@@ -1693,12 +1693,22 @@ static VISITOR_CACHE: LazyLock<std::sync::Mutex<VisitorCache>> =
     LazyLock::new(|| std::sync::Mutex::new(None));
 const VISITOR_TTL: Duration = Duration::from_secs(30 * 60);
 const VISITOR_FAIL_COOLDOWN: Duration = Duration::from_secs(30);
+const VISITOR_ID_API_URL: &str = "https://music.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
 const VISITOR_DATA_URL: &str = "https://www.youtube.com/sw.js_data";
 const MUSIC_HOME_URL: &str = "https://music.youtube.com/";
 const UA_WEB: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
 
-/// Extracts a visitor id from `sw.js_data` JSON or homepage HTML: the value
-/// of the `VISITOR_DATA` / `visitorData` key, JSON-escape-processed.
+fn is_plausible_visitor_token(s: &str) -> bool {
+    (10..=1024).contains(&s.len())
+        && s.starts_with("Cg")
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'%' | b'=' | b'+' | b'/' | b'.')
+        })
+}
+
+/// Extracts a visitor id from InnerTube `visitor_id` JSON, `sw.js_data`
+/// (XSSI-prefixed nested JSON array `)]}'\n\n[["yt.sw.adr",null,[[[..., "Cg..."]]]]]`),
+/// or homepage HTML (`VISITOR_DATA` / `visitorData` key).
 fn extract_visitor_data(text: &str) -> Option<String> {
     for key in ["\"VISITOR_DATA\":\"", "\"visitorData\":\""] {
         let Some(start) = text.find(key) else { continue };
@@ -1728,6 +1738,42 @@ fn extract_visitor_data(text: &str) -> Option<String> {
             .replace("\\\"", "\"")
             .replace("\\\\", "\\");
         return Some(unescaped);
+    }
+
+    // Modern `https://www.youtube.com/sw.js_data` returns an XSSI-prefixed
+    // positional JSON array with no `VISITOR_DATA` key name; the visitor token
+    // sits at `data[0][2][0][0][13]` (with a scan fallback across that inner
+    // array in case YouTube shifts the slot).
+    let trimmed = text.trim_start();
+    let json_body = trimmed
+        .strip_prefix(")]}'")
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    if json_body.starts_with('[') {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_body) {
+            if let Some(arr) = val
+                .get(0)
+                .and_then(|v| v.get(2))
+                .and_then(|v| v.get(0))
+                .and_then(|v| v.get(0))
+                .and_then(|v| v.as_array())
+            {
+                if let Some(tok) = arr
+                    .get(13)
+                    .and_then(|v| v.as_str())
+                    .filter(|s| is_plausible_visitor_token(s))
+                {
+                    return Some(tok.to_string());
+                }
+                if let Some(tok) = arr
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .find(|s| is_plausible_visitor_token(s))
+                {
+                    return Some(tok.to_string());
+                }
+            }
+        }
     }
     None
 }
@@ -1792,12 +1838,49 @@ fn visitor_data_bounded(
     }
     let fetched = (|| {
         let left = remaining(deadline).ok()?;
-        let sw_budget = left.min(if allow_html_fallback {
+        let api_budget = left.min(if allow_html_fallback {
             Duration::from_secs(4)
         } else {
             Duration::from_millis(2_000)
         });
-        // 1) Service-worker data endpoint (JSON, small).
+        // 1) InnerTube `visitor_id` endpoint (~532 B JSON, ~200 ms, directly
+        //    returns a compact `WEB_REMIX` `responseContext.visitorData`).
+        let visitor_req_body = serde_json::json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB_REMIX",
+                    "clientVersion": "1.20260707.12.00",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            }
+        });
+        if let Ok(resp) = client
+            .post(VISITOR_ID_API_URL)
+            .header(reqwest::header::USER_AGENT, UA_WEB)
+            .header(reqwest::header::ORIGIN, "https://music.youtube.com")
+            .header(reqwest::header::REFERER, "https://music.youtube.com/")
+            .header("X-YouTube-Client-Name", "67")
+            .header("X-YouTube-Client-Version", "1.20260707.12.00")
+            .json(&visitor_req_body)
+            .timeout(api_budget)
+            .send()
+        {
+            if resp.status().is_success() {
+                if let Ok(bytes) = read_capped(resp, 64 * 1024) {
+                    if let Some(vd) = extract_visitor_data(&String::from_utf8_lossy(&bytes)) {
+                        log::info!("visitor_data: fetched via visitor_id ({} chars)", vd.len());
+                        return Some(vd);
+                    }
+                }
+            }
+        }
+        // 2) Service-worker data endpoint (`sw.js_data` XSSI JSON array, ~3 KB).
+        let sw_budget = remaining(deadline).ok()?.min(if allow_html_fallback {
+            Duration::from_secs(4)
+        } else {
+            Duration::from_millis(1_500)
+        });
         if let Ok(resp) = client
             .get(VISITOR_DATA_URL)
             .header(reqwest::header::USER_AGENT, UA_WEB)
@@ -1808,6 +1891,7 @@ fn visitor_data_bounded(
             if resp.status().is_success() {
                 if let Ok(bytes) = read_capped(resp, 1024 * 1024) {
                     if let Some(vd) = extract_visitor_data(&String::from_utf8_lossy(&bytes)) {
+                        log::info!("visitor_data: fetched via sw.js_data ({} chars)", vd.len());
                         return Some(vd);
                     }
                 }
@@ -1817,7 +1901,7 @@ fn visitor_data_bounded(
             return None;
         }
         let html_budget = remaining(deadline).ok()?.min(Duration::from_secs(5));
-        // 2) Music homepage HTML fallback (background prewarm only).
+        // 3) Music homepage HTML fallback (background prewarm only).
         if let Ok(resp) = client
             .get(MUSIC_HOME_URL)
             .header(reqwest::header::USER_AGENT, UA_WEB)
@@ -1831,6 +1915,7 @@ fn visitor_data_bounded(
             if resp.status().is_success() {
                 if let Ok(bytes) = read_capped(resp, MAX_METADATA_BYTES) {
                     if let Some(vd) = extract_visitor_data(&String::from_utf8_lossy(&bytes)) {
+                        log::info!("visitor_data: fetched via music homepage ({} chars)", vd.len());
                         return Some(vd);
                     }
                 }
@@ -3077,6 +3162,33 @@ mod tests {
     fn visitor_data_absent_or_empty_is_none() {
         assert_eq!(extract_visitor_data("<html>nope</html>"), None);
         assert_eq!(extract_visitor_data("\"VISITOR_DATA\":\"\""), None);
+    }
+
+    #[test]
+    fn visitor_data_extracts_from_xssi_sw_js_data_array() {
+        let sample = ")]}'\n\n[[\"yt.sw.adr\",null,[[[\"en-GB\",\"IN\",null,\"2001:db8::1\",null,null,null,null,null,null,null,\"\",\"\",\"CgtQVXczZUpHMXY5Sifz6zYBjIKCgJJThIEGgAgZQ%3D%3D\"]]]]]";
+        assert_eq!(
+            extract_visitor_data(sample).as_deref(),
+            Some("CgtQVXczZUpHMXY5Sifz6zYBjIKCgJJThIEGgAgZQ%3D%3D")
+        );
+    }
+
+    #[test]
+    fn visitor_data_extracts_from_xssi_sw_js_data_shifted_index() {
+        let sample = ")]}'\n[[\"yt.sw.adr\",null,[[[\"en\",\"US\",null,null,\"CgtTaGlmdGVkVG9rZW4xMjM%3D\"]]]]]";
+        assert_eq!(
+            extract_visitor_data(sample).as_deref(),
+            Some("CgtTaGlmdGVkVG9rZW4xMjM%3D")
+        );
+    }
+
+    #[test]
+    fn visitor_data_extracts_from_innertube_visitor_id_response() {
+        let sample = r#"{"responseContext":{"visitorData":"Cgt3NHNtMDcwOUk3NCifz6zYBjIKCgJKUBIEGgAgZQ%3D%3D","responseId":"abc"}}"#;
+        assert_eq!(
+            extract_visitor_data(sample).as_deref(),
+            Some("Cgt3NHNtMDcwOUk3NCifz6zYBjIKCgJKUBIEGgAgZQ%3D%3D")
+        );
     }
 
     #[test]
