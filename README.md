@@ -22,24 +22,47 @@ for online streaming and personal use.
 Windows) · pure-Rust `musico_core` JNI engine.
 
 <p align="center">
-  <img src="docs/screenshots/home-dark.png" width="48%" alt="Music0 — Desktop Home: Jump back in quick picks, hero card, and floating player dock"/>
-  <img src="docs/screenshots/home-shelves.png" width="48%" alt="Music0 — Home shelves: Smart Mixes and personalized recommendations"/>
+  <img src="docs/screenshots/lyrics-demo.gif" width="49%" alt="Music0 — Live: karaoke-synced Lyrics Studio in Cinema mode"/>
+  <img src="docs/screenshots/palettes.gif" width="49%" alt="Music0 — Live: 5 color palettes switching instantly"/>
   <br/>
-  <img src="docs/screenshots/lyrics-cinema.png" width="48%" alt="Music0 — Split-stage Lyrics Studio in Cinema mode with synced LRCLIB lyrics"/>
-  <img src="docs/screenshots/queue-up-next.png" width="48%" alt="Music0 — Now Playing Up Next queue alongside cover-tinted artwork stage"/>
-  <br/>
-  <img src="docs/screenshots/radio-moods.png" width="48%" alt="Music0 — Radio: Ambient, moods &amp; stations grid"/>
-  <img src="docs/screenshots/library.png" width="48%" alt="Music0 — Library: Liked Songs, Downloads, Smart Mixes, and Playlists"/>
-  <br/>
-  <img src="docs/screenshots/playlist-detail.png" width="48%" alt="Music0 — Playlist detail with Play, Shuffle, Offline download, and track list"/>
-  <img src="docs/screenshots/equalizer.png" width="48%" alt="Music0 — 5-band Equalizer (60Hz–14kHz), presets, and Bass boost"/>
-  <br/>
-  <img src="docs/screenshots/settings.png" width="48%" alt="Music0 — Settings: 5 themes, Lyrics backdrop, Streaming quality, Airplane Mode, and Autoplay"/>
-  <img src="docs/screenshots/import-playlist.png" width="48%" alt="Music0 — Import playlist from Spotify/Apple Music links or CSV, JSON, and M3U files"/>
-  <br/>
-  <img src="docs/screenshots/mobile-home.png" width="32%" alt="Music0 — Compact mobile Home layout with floating mini-player and capsule nav"/>
-  <img src="docs/screenshots/mobile-lyrics.png" width="32%" alt="Music0 — Compact mobile Lyrics Studio in Cinema mode"/>
+  <img src="docs/screenshots/home-scroll.gif" width="49%" alt="Music0 — Live: scrolling the personalized Home shelves"/>
+  <img src="docs/screenshots/theme-toggle.gif" width="49%" alt="Music0 — Live: one-tap theme flip into dark mode"/>
 </p>
+
+| 🎧 InnerTube + JioSaavn | ⚡ ~1–2 s stream start | 📝 Karaoke lyrics | 🎛 8-preset EQ |
+|:---:|:---:|:---:|:---:|
+| 📻 Mood &amp; genre radio | ⬇️ Offline + LRU cache | 🎨 5 palettes · Light/Dark | 🤖 On-device taste mixes |
+
+<details>
+<summary><b>📱 More screens</b> — <i>tap to expand</i></summary>
+<br/>
+<p align="center">
+  <img src="docs/screenshots/phone-flow.gif" width="24%" alt="Music0 — Live on Android: Home, Library, Search, and Profile in one flow"/>
+  <img src="docs/screenshots/mobile-home.png" width="24%" alt="Music0 — Compact Home layout with floating mini-player and capsule nav"/>
+  <img src="docs/screenshots/mobile-lyrics.png" width="24%" alt="Music0 — Compact Lyrics Studio with karaoke sync and Cinema mode"/>
+  <img src="docs/screenshots/mobile-library.png" width="24%" alt="Music0 — Compact Library with quick tabs, Smart Mixes, and Your playlists"/>
+  <br/>
+  <img src="docs/screenshots/profile.png" width="24%" alt="Music0 — Listener profile with play stats, taste profile, and quick theme switcher"/>
+  <img src="docs/screenshots/import-playlist.png" width="24%" alt="Music0 — Importing a playlist from a Spotify / Apple Music link or CSV / JSON / M3U file"/>
+  <img src="docs/screenshots/mobile-queue.png" width="24%" alt="Music0 — Compact Up Next queue with per-track remove"/>
+  <img src="docs/screenshots/home.png" width="24%" alt="Music0 — Desktop Home: Jump back in quick picks, Spotlight hero card, and floating player dock"/>
+  <br/>
+  <img src="docs/screenshots/library.png" width="24%" alt="Music0 — Library: Recently Played, Liked Songs, Downloads, Albums, and Smart Mixes"/>
+  <img src="docs/screenshots/radio-moods.png" width="24%" alt="Music0 — Radio: Ambient, moods &amp; stations grid"/>
+  <img src="docs/screenshots/settings.png" width="24%" alt="Music0 — Settings: Theme modes, 5 color palettes, Lyrics backdrop, Streaming quality, and Airplane Mode"/>
+  <img src="docs/screenshots/equalizer.png" width="24%" alt="Music0 — 5-band Equalizer (60Hz–14kHz) with frequency curve, profiles, and Bass boost"/>
+  <br/>
+  <img src="docs/screenshots/search.png" width="24%" alt="Music0 — Instant search with live results"/>
+  <img src="docs/screenshots/downloads.png" width="24%" alt="Music0 — Downloads hub with Downloaded / Cached tabs"/>
+  <img src="docs/screenshots/playlist-detail.png" width="24%" alt="Music0 — Daily Discovery smart mix detail with Play, Shuffle, and Save"/>
+  <img src="docs/screenshots/lyrics-cinema.png" width="24%" alt="Music0 — Split-stage Lyrics Studio in Cinema mode with synced karaoke lyrics"/>
+  <br/>
+  <img src="docs/screenshots/queue-up-next.png" width="24%" alt="Music0 — Now Playing with the Up Next queue panel"/>
+  <img src="docs/screenshots/albums.png" width="24%" alt="Music0 — Albums grid with one-tap Save to library"/>
+  <img src="docs/screenshots/library-dark.png" width="24%" alt="Music0 — Library in dark mode with full palette theming"/>
+  <img src="docs/screenshots/radio-station.png" width="24%" alt="Music0 — Radio station detail: curated Commute playlists"/>
+</p>
+</details>
 
 ## What it does
 
@@ -72,8 +95,9 @@ Windows) · pure-Rust `musico_core` JNI engine.
   (**Fluid**, **Glow**, **Aurora**, **Rain**, **Dark**).
 - **Audio & Equalizer** — gapless playback, Autoplay, Skip Silence and
   Playback Speed (`0.75×`–`2×`) on Android, and a 5-band Equalizer
-  (`60Hz`–`14kHz`) with 6 presets (**Flat**, **Bass**, **Vocal**, **Rock**,
-  **Electronic**, **Warm**) and Bass Boost — powered by Media3 ExoPlayer +
+  (`60Hz`–`14kHz`) with 8 presets (**Flat**, **Bass**, **Vocal**, **Rock**,
+  **Electronic**, **Warm**, **Acoustic**, **Late Night**) and Bass boost —
+  powered by Media3 ExoPlayer +
   Android AudioFX on Android, and Symphonia + CPAL + 10-band biquad DSP EQ
   (with AutoEQ and loudness normalization support in `musico_playback`) on
   Desktop.

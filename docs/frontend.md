@@ -1,6 +1,6 @@
 # Frontend & UI Layer
 
-Music0's UI for both **Android** and **Desktop** (Linux, macOS, Windows) is built in **Kotlin Compose Multiplatform** (`android/shared/`). Tauri and WebViews were retired in `v1.0.0` ([ADR-0005](adr/0005-compose-multiplatform-and-jni-core.md)), and the legacy web/PWA preview was retired post-`v1.0.1`.
+Music0's UI for both **Android** and **Desktop** (Linux, macOS, Windows) is built in **Kotlin Compose Multiplatform** (`android/shared/`). Tauri and the WebView **UI shell** were retired in `v1.0.0` ([ADR-0005](adr/0005-compose-multiplatform-and-jni-core.md)), and the legacy web/PWA preview was retired post-`v1.0.1`. The only WebView in the shipped app is the Android-only, network-blocked headless BotGuard bridge in `AndroidYouTubeBridge.kt`; it renders no UI and is not part of the Compose stack ([ADR-0007](adr/0007-android-botguard-webview-bridge.md)).
 
 ---
 

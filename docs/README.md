@@ -24,9 +24,9 @@ for contributors, reviewers, and anyone debugging the runtime.
 | [ARCHITECTURE.md](../ARCHITECTURE.md) | System overview, CMP + JNI design, threads, crate boundaries, core flows, CI/packaging |
 | [development.md](development.md) | Prerequisites, Compose Multiplatform and Android development, env vars, logs, common tasks |
 | [testing.md](testing.md) | Test layers, hermetic Rust tests, Compose Multiplatform checks, 19 live tests |
-| [ipc.md](ipc.md) | Production JNI bridge (`musico_core/src/mobile.rs`, 48 commands) |
+| [ipc.md](ipc.md) | Production JNI bridge (`musico_core/src/mobile.rs`, 49 commands) |
 | [frontend.md](frontend.md) | Compose Multiplatform UI architecture, Material 3 Expressive design system, Light/Dark `ThemeMode`, controls, and shapes |
-| [online-stack.md](online-stack.md) | InnerTube, JioSaavn, `InnerTubeDirectSource`, Piped/Invidious, loopback `stream_server.rs`, `playlist_import.rs`, `yt-dlp`, LRCLIB |
+| [online-stack.md](online-stack.md) | InnerTube, JioSaavn, `InnerTubeDirectSource`, Piped/Invidious, Android BotGuard/`player_js.rs`, loopback `stream_server.rs`, `playlist_import.rs`, `yt-dlp`, LRCLIB |
 | [data-storage.md](data-storage.md) | Desktop/Android paths, `settings.json`, `ui_prefs.json`, sled trees (`mobile:*`), stream/cover caches, reset |
 | [release.md](release.md) | Versioning, tag scheme, `release.yml`, `desktop-core-so.yml`, artifacts, signing/secrets, local builds, rollback |
 | [flatpak.md](flatpak.md) | Linux AppImage & Flatpak packaging (`io.github.aryan007h.Music0`), sandbox paths, bundled `yt-dlp` + `deno` |
@@ -43,8 +43,9 @@ for contributors, reviewers, and anyone debugging the runtime.
 | [0002](adr/0002-separate-app-identity.md) | A separate `musico-online` app identity and data namespace | Accepted (amended) |
 | [0003](adr/0003-tiered-stream-resolution.md) | Tiered stream resolution: cache → direct sources → yt-dlp | Accepted (amended by [ADR-0006](adr/0006-loopback-progressive-streaming.md)) |
 | [0004](adr/0004-local-first-recommender.md) | A local-first recommender with no cloud profile | Accepted (amended) |
-| [0005](adr/0005-compose-multiplatform-and-jni-core.md) | Compose Multiplatform UI over a pure-Rust JNI core | Accepted |
-| [0006](adr/0006-loopback-progressive-streaming.md) | Progressive playback via a loopback HTTP/1.1 range server | Accepted |
+| [0005](adr/0005-compose-multiplatform-and-jni-core.md) | Compose Multiplatform UI over a pure-Rust JNI core | Accepted (amended by [ADR-0007](adr/0007-android-botguard-webview-bridge.md)) |
+| [0006](adr/0006-loopback-progressive-streaming.md) | Progressive playback via a loopback HTTP/1.1 range server | Accepted (amended) |
+| [0007](adr/0007-android-botguard-webview-bridge.md) | Android BotGuard PoToken and `base.js` solving via a locked-down headless WebView | Accepted |
 
 ## Documentation conventions
 
@@ -76,8 +77,8 @@ for contributors, reviewers, and anyone debugging the runtime.
 │   ├── verify-downloads.md
 │   ├── troubleshooting.md
 │   ├── brand/             BRAND_GUIDELINES.md, palette.json, SVGs, banner.png
-│   ├── screenshots/       12 current CMP UI screenshots
-│   └── adr/               ADRs 0001–0006
+│   ├── screenshots/       20 current CMP UI screenshots + 5 demo GIFs
+│   └── adr/               ADRs 0001–0007
 ├── android/               Compose Multiplatform app (:shared, :app, :desktopApp)
 ├── musico_core/           Pure-Rust JNI core (mobile.rs, cover.rs, lyrics.rs, config.rs, identity.rs, online/)
 ├── musico_playback/       Audio engine crate (Rust, including http_source.rs, resampler.rs, eq.rs)

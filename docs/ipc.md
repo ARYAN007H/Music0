@@ -6,7 +6,7 @@ The production **Android** and **Desktop** Compose Multiplatform apps communicat
 
 ## 1. JNI Transport & Envelope
 
-`musico_core/src/mobile.rs` exports exactly two `extern "system"` JNI functions on package `io.github.aryan007h.musicoonline.core.MusicoCore`:
+`musico_core/src/mobile.rs` exports two cross-platform `extern "system"` JNI functions on package `io.github.aryan007h.musicoonline.core.MusicoCore`, plus one Android-only bridge registration:
 
 1. **`initNative(filesDir: String, cacheDir: String)`**
    - Must be called once before any `invoke` call.
@@ -20,6 +20,7 @@ The production **Android** and **Desktop** Compose Multiplatform apps communicat
      { "ok": false, "error": "human-readable message" }
      ```
    - There are **no Rust-to-UI push events** in CMP. Long-running progress (`library.playlist.import`) and Desktop playback state (`player.state`) are polled from Kotlin (`150 ms` loop in `DesktopPlayback.kt`).
+3. **`registerAndroidBridgeNative(bridge: Any)`** — Android only. Registers the Kotlin `AndroidYouTubeBridge` (locked-down headless WebView BotGuard PoToken minter + sandboxed `base.js` V8 evaluator) with `online/player_js.rs`. Called from `MainActivity.kt` after `initNative`; Desktop builds do not compile or call it.
 
 ### `OnlineTrack` JSON shape (camelCase / snake_case tolerant)
 
@@ -33,7 +34,7 @@ Commands taking a `track` (`track.resolve`, `playlist.add_track`, `library.likes
 
 ---
 
-## 2. Production JNI Command Catalog (48 Commands)
+## 2. Production JNI Command Catalog (49 Commands)
 
 ### Core, Settings & Updates (4)
 
@@ -118,6 +119,12 @@ Single-flight, cancelable importer (`musico_core/src/online/playlist_import.rs`)
 | Command | Request Args | Response `data` | Notes |
 |---|---|---|---|
 | `lyrics.enhanced` | `{ title, artist?, trackId?, videoId?, durationSecs? }` | `{ track_id, synced, source, has_word_sync, has_romanized, has_translation, lines }` | `ensure_online()`-gated; tries LRCLIB (synced → plain) then YouTube Music plain lyrics. |
+
+### System (1)
+
+| Command | Request Args | Response `data` | Notes |
+|---|---|---|---|
+| `system.trim_memory` | `{}` | `{ trimmed: true }` | Calls glibc `malloc_trim(0)` on Linux GNU targets; a no-op elsewhere. Also invoked internally after Desktop `player.stop`. |
 
 ### Desktop JVM Audio Engine (`player.*`, 10)
 

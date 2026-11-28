@@ -43,8 +43,8 @@
 
   <screenshots>
     <screenshot type="default">
-      <caption>Desktop Home shelves and floating player dock in dark theme</caption>
-      <image type="source">https://raw.githubusercontent.com/ARYAN007H/Music0/main/docs/screenshots/home-dark.png</image>
+      <caption>Desktop Home: Jump back in quick picks, Spotlight hero card, and floating player dock</caption>
+      <image type="source">https://raw.githubusercontent.com/ARYAN007H/Music0/main/docs/screenshots/home.png</image>
     </screenshot>
     <screenshot>
       <caption>Personalized Smart Mixes and Home shelves</caption>
