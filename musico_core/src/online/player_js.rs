@@ -1,16 +1,17 @@
 //! YouTube `base.js` discovery, `signatureTimestamp` / public WAA API key
-//! extraction, `signatureCipher` + `n`-parameter URL rewriting, and the
-//! platform-agnostic bridge for Android headless-WebView BotGuard PoToken
-//! minting & V8 JS evaluation.
+//! extraction, live `base.js` URL-builder instrumentation, `signatureCipher` +
+//! `n`-parameter URL rewriting, and the platform-agnostic bridge for Android
+//! headless-WebView BotGuard PoToken minting & V8 execution.
 //!
 //! Security invariants:
 //! - Player script URLs are strictly allowlisted to `https://www.youtube.com`
 //!   and `https://music.youtube.com` under `/s/player/.../base.js` (port 443,
 //!   no userinfo, no path traversal).
-//! - Response bodies are strictly capped (`6 MiB` for `base.js`, `256 KiB`
+//! - Response bodies are strictly capped (`6 MiB` for `base.js`, `512 KiB`
 //!   for bootstrap pages).
 //! - Zero hardcoded Google/YouTube API keys: the public JNN/WAA key is
-//!   extracted dynamically from YouTube's own `base.js` at runtime.
+//!   extracted dynamically from YouTube's own `base.js` at runtime (supporting
+//!   both `player_ias` assignment `=` and `player_es6` object-literal `:` forms).
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -26,9 +27,10 @@ const PLAYER_TTL: Duration = Duration::from_secs(6 * 3600);
 const PLAYER_FAIL_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_BOOTSTRAP_BYTES: u64 = 512 * 1024;
 const MAX_PLAYER_JS_BYTES: u64 = 6 * 1024 * 1024;
-const MAX_SNIPPET_BYTES: usize = 128 * 1024;
 const MAX_TRANSFORM_OUTPUT_LEN: usize = 4096;
 const TRANSFORM_CACHE_CAP: usize = 256;
+const MIN_BRIDGE_TIMEOUT_MS: u64 = 300;
+const MAX_BRIDGE_TIMEOUT_MS: u64 = 18_000;
 
 /// Minted BotGuard Proof-of-Origin tokens bound to a visitor session & video.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,17 +48,35 @@ pub struct PoTokenBundle {
 /// tokenless InnerTube clients + `yt-dlp`.
 pub trait PlatformYouTubeBridge: Send + Sync {
     /// Mints a BotGuard PoToken pair for `(video_id, visitor_data)` using the
-    /// dynamically extracted public WAA/JNN API key.
+    /// dynamically extracted public WAA/JNN API key within `timeout_ms`.
     fn mint_po_token(
         &self,
         video_id: &str,
         visitor_data: &str,
         waa_api_key: &str,
+        timeout_ms: u64,
     ) -> Option<PoTokenBundle>;
 
-    /// Evaluates a self-contained JS snippet that expects `__musico_arg` (a
-    /// JSON-encoded string) and returns a transformed string.
-    fn eval_js(&self, script: &str, arg: &str) -> Option<String>;
+    /// Loads an instrumented YouTube `base.js` once per `player_hash` into the
+    /// isolated network-blocked V8 WebView, exposing `globalThis.__musico_url_builder`.
+    fn load_player_js(
+        &self,
+        player_hash: &str,
+        instrumented_js: &str,
+        timeout_ms: u64,
+    ) -> bool;
+
+    /// Invokes `globalThis.__musico_url_builder(media_url, sig_param, signature)`
+    /// inside the loaded V8 isolate and returns the solved URL string (from which
+    /// Rust extracts only the solved `n` and `sig_param` values, dropping `alr=yes`).
+    fn solve_player_url(
+        &self,
+        player_hash: &str,
+        media_url: &str,
+        sig_param: &str,
+        signature: &str,
+        timeout_ms: u64,
+    ) -> Option<String>;
 }
 
 static PLATFORM_BRIDGE: OnceLock<Arc<dyn PlatformYouTubeBridge>> = OnceLock::new();
@@ -74,13 +94,16 @@ pub(crate) fn has_platform_bridge() -> bool {
 }
 
 /// Parsed artifacts extracted from the active YouTube `base.js` player script.
+/// Note: the full ~3 MB JS body is NOT retained in Rust heap once loaded into
+/// the Android V8 isolate.
 #[derive(Debug, Clone)]
 pub(crate) struct PlayerJsInfo {
     pub player_hash: String,
+    pub player_url: String,
     pub signature_timestamp: Option<u64>,
     pub waa_api_key: Option<String>,
-    pub sig_script: Option<String>,
-    pub n_script: Option<String>,
+    pub url_builder_fn: Option<String>,
+    pub v8_loaded: bool,
 }
 
 type PlayerCacheState = Option<Result<(PlayerJsInfo, Instant), Instant>>;
@@ -108,6 +131,16 @@ static PLAYER_HTTP: LazyLock<Option<reqwest::blocking::Client>> = LazyLock::new(
         .build()
         .ok()
 });
+
+fn remaining_timeout_ms(deadline: Instant) -> Option<u64> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    let ms = rem.as_millis() as u64;
+    if ms < MIN_BRIDGE_TIMEOUT_MS {
+        None
+    } else {
+        Some(ms.min(MAX_BRIDGE_TIMEOUT_MS))
+    }
+}
 
 /// Strictly validates a YouTube `base.js` player script URL.
 pub(crate) fn is_trusted_player_js_url(raw: &str) -> bool {
@@ -151,31 +184,54 @@ pub(crate) fn extract_signature_timestamp(js: &str) -> Option<u64> {
 
 /// Extracts the public JNN/WAA `X-Goog-Api-Key` from `base.js` without
 /// hardcoding any key literal in source code.
+///
+/// Supports both `player_ias` assignment (`c["X-Goog-Api-Key"]="..."`) and
+/// `player_es6` object-literal (`{["X-Goog-Api-Key"]:"..."}` / `"X-Goog-Api-Key":"..."`).
 pub(crate) fn extract_waa_api_key(js: &str) -> Option<String> {
-    // YouTube's `base.js` binds the WAA client headers as:
-    // `["X-Goog-Api-Key"]:"<key>"` or `"X-Goog-Api-Key":"<key>"`.
-    for needle in [
-        "[\"X-Goog-Api-Key\"]:\"",
-        "\"X-Goog-Api-Key\":\"",
-        "['X-Goog-Api-Key']:'",
-        "'X-Goog-Api-Key':'",
-    ] {
-        let mut offset = 0usize;
-        while let Some(pos) = js[offset..].find(needle) {
-            let start = offset + pos + needle.len();
-            let quote = needle.as_bytes()[needle.len() - 1];
-            let rest = &js[start..];
-            if let Some(end) = rest.as_bytes().iter().position(|&b| b == quote) {
-                let candidate = &rest[..end];
-                if (25..=64).contains(&candidate.len())
-                    && candidate
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                {
-                    return Some(candidate.to_string());
-                }
-            }
-            offset = start;
+    let marker = "X-Goog-Api-Key";
+    let bytes = js.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = js[offset..].find(marker) {
+        let mut i = offset + rel + marker.len();
+        offset = i;
+        // Skip closing quote (if any), optional `]`, whitespace, and `=` or `:`.
+        if matches!(bytes.get(i), Some(b'"' | b'\'')) {
+            i += 1;
+        }
+        while matches!(bytes.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b']') {
+            i += 1;
+        }
+        while matches!(bytes.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            i += 1;
+        }
+        if !matches!(bytes.get(i), Some(b'=' | b':')) {
+            continue;
+        }
+        i += 1;
+        while matches!(bytes.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            i += 1;
+        }
+        let Some(&quote) = bytes.get(i).filter(|&&b| b == b'"' || b == b'\'') else {
+            continue;
+        };
+        i += 1;
+        let start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            continue;
+        }
+        let candidate = &js[start..i];
+        if (25..=64).contains(&candidate.len())
+            && candidate
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Some(candidate.to_string());
         }
     }
     None
@@ -233,158 +289,98 @@ fn extract_js_url_from_html(html: &str) -> Option<String> {
     }
 }
 
-/// Scans forward from `open_brace` (`{`) to find the matching closing `}`,
-/// respecting JS single/double quotes and backslash escapes.
-fn find_matching_brace(src: &str, open_brace: usize, max_span: usize) -> Option<usize> {
-    let bytes = src.as_bytes();
-    if bytes.get(open_brace) != Some(&b'{') {
-        return None;
-    }
-    let limit = (open_brace + max_span).min(bytes.len());
-    let mut depth = 0i32;
-    let mut i = open_brace;
-    let mut quote: Option<u8> = None;
-    while i < limit {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-        } else {
-            match b {
-                b'\'' | b'"' | b'`' => quote = Some(b),
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(i);
-                    }
-                }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    None
+fn is_js_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
 }
 
-fn is_ident_byte(b: u8) -> bool {
+fn is_js_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
-/// Extracts a self-contained JS snippet for YouTube's classic `signatureCipher`
-/// transform (`a=a.split(""); <obj>.<fn>(a,...); return a.join("")`).
-pub(crate) fn extract_sig_solver_script(js: &str) -> Option<String> {
-    // Classic YouTube signature decipher body contains `.split("")` and `.join("")`.
-    let split_marker = ".split(\"\")";
-    let mut search_from = 0usize;
-    while let Some(rel) = js[search_from..].find(split_marker) {
-        let pos = search_from + rel;
-        search_from = pos + split_marker.len();
-        let window_start = pos.saturating_sub(80);
-        let window_end = (pos + 600).min(js.len());
-        let window = &js[window_start..window_end];
-        if !window.contains(".join(\"\")") {
+fn is_valid_js_ident(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 32
+        && is_js_ident_start(bytes[0])
+        && bytes[1..].iter().all(|&b| is_js_ident_continue(b))
+}
+
+/// Locates YouTube's internal 3-parameter playback URL builder function inside
+/// `base.js` (e.g. `$o=function(a,b,c){...a.set("alr","yes");c&&(c=...)}` in
+/// `player_ias` or `ZH=function(a,b="",c=""){...a.set("alr","yes");c&&(c=...)}`
+/// in `player_es6`).
+///
+/// Calling this function inside the player closure with `(url, sp, s)` runs
+/// YouTube's own exact `signatureCipher` decipher AND `n`-challenge transform
+/// regardless of string-table / XOR obfuscation changes.
+pub(crate) fn extract_url_builder_fn(js: &str) -> Option<String> {
+    let marker = ".set(\"alr\",\"yes\");";
+    let mut offset = 0usize;
+    while let Some(rel) = js[offset..].find(marker) {
+        let pos = offset + rel;
+        offset = pos + marker.len();
+        // Check that immediately after `.set("alr","yes");` comes `<c>&&(<c>=`
+        // (the signature assignment branch on the 3rd parameter).
+        let after_end = (pos + marker.len() + 24).min(js.len());
+        let after = &js[pos + marker.len()..after_end];
+        if !after.contains("&&(") {
             continue;
         }
-        // Locate the enclosing `function(a){` before `pos`.
-        let before = &js[window_start..pos];
-        let Some(fn_rel) = before.rfind("function(") else {
+        // Look backward up to 160 bytes for `<ident>=function(<p1>,<p2>,<p3>){`
+        let win_start = pos.saturating_sub(160);
+        let before = &js[win_start..pos];
+        let Some(fn_rel) = before.rfind("=function(") else {
             continue;
         };
-        let fn_start = window_start + fn_rel;
-        let Some(open_rel) = js[fn_start..pos].find('{') else {
+        let eq_pos = win_start + fn_rel;
+        // Parse the parameter list inside `function(...)` and require 3 params.
+        let params_start = eq_pos + "=function(".len();
+        let Some(params_close_rel) = js[params_start..pos].find(')') else {
             continue;
         };
-        let open_brace = fn_start + open_rel;
-        let Some(close_brace) = find_matching_brace(js, open_brace, 2048) else {
-            continue;
-        };
-        let fn_code = &js[fn_start..=close_brace];
-        if !fn_code.contains(".join(\"\")") {
+        let params = &js[params_start..params_start + params_close_rel];
+        let param_count = params.split(',').filter(|p| !p.trim().is_empty()).count();
+        if param_count != 3 {
             continue;
         }
-        // Find the helper object name `<obj>.<method>(` invoked inside the body.
-        let body = &js[open_brace + 1..close_brace];
-        let helper_name = find_sig_helper_name(body);
-        let helper_decl = if let Some(ref name) = helper_name {
-            extract_var_object_decl(js, name).unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let snippet = format!(
-            "(function(){{\n{helper_decl}\nvar __dec = {fn_code};\nreturn String(__dec(__musico_arg));\n}})()"
-        );
-        if snippet.len() <= MAX_SNIPPET_BYTES {
-            return Some(snippet);
+        let third_param = params
+            .split(',')
+            .nth(2)
+            .map(|p| p.split('=').next().unwrap_or("").trim())
+            .unwrap_or("");
+        if third_param.is_empty() || !after.starts_with(&format!("{third_param}&&({third_param}=")) {
+            continue;
+        }
+        // Extract `<ident>` immediately preceding `=function(`.
+        let bytes = js.as_bytes();
+        let mut id_start = eq_pos;
+        while id_start > 0 && is_js_ident_continue(bytes[id_start - 1]) {
+            id_start -= 1;
+        }
+        let ident = &js[id_start..eq_pos];
+        if is_valid_js_ident(ident) {
+            return Some(ident.to_string());
         }
     }
     None
 }
 
-fn find_sig_helper_name(body: &str) -> Option<String> {
-    // Body looks like: `a=a.split("");Xy.ab(a,3);Xy.cd(a,1);return a.join("")`
-    for stmt in body.split(';') {
-        let s = stmt.trim();
-        if s.contains(".split(") || s.contains(".join(") || s.starts_with("return") {
-            continue;
-        }
-        if let Some(dot) = s.find('.') {
-            let candidate = s[..dot].trim();
-            if !candidate.is_empty()
-                && candidate.len() <= 16
-                && candidate.bytes().all(is_ident_byte)
-                && !candidate.as_bytes()[0].is_ascii_digit()
-            {
-                return Some(candidate.to_string());
-            }
-        }
+/// Injects `globalThis.__musico_url_builder = <fn_name>;` right before the
+/// player closure's closing `})(_yt_player);` so the isolated V8 WebView can
+/// invoke YouTube's own playback URL builder cleanly without modifying any
+/// internal obfuscated functions.
+pub(crate) fn instrument_player_js(js: &str, fn_name: &str) -> Option<String> {
+    if !is_valid_js_ident(fn_name) {
+        return None;
     }
-    None
-}
-
-fn extract_var_object_decl(js: &str, name: &str) -> Option<String> {
-    let needle = format!("var {name}={{");
-    let start = js.find(&needle)?;
-    let open_brace = start + needle.len() - 1;
-    let close_brace = find_matching_brace(js, open_brace, 8192)?;
-    Some(format!("{};", &js[start..=close_brace]))
-}
-
-/// Extracts a self-contained JS snippet for YouTube's `n`-challenge transform
-/// by locating the `"enhanced_except_"` guard inside the transform function.
-pub(crate) fn extract_n_solver_script(js: &str) -> Option<String> {
-    let marker = "enhanced_except_";
-    let marker_pos = js.find(marker)?;
-    // Walk backward up to 48 KiB to find the enclosing `function(a){` whose
-    // matching `}` encloses `marker_pos`.
-    let scan_start = marker_pos.saturating_sub(48 * 1024);
-    let prefix = &js[scan_start..marker_pos];
-    let mut cursor = prefix.len();
-    while let Some(rel) = prefix[..cursor].rfind("function(") {
-        let fn_start = scan_start + rel;
-        if let Some(open_rel) = js[fn_start..marker_pos].find('{') {
-            let open_brace = fn_start + open_rel;
-            if let Some(close_brace) = find_matching_brace(js, open_brace, 64 * 1024) {
-                if close_brace > marker_pos {
-                    let fn_code = &js[fn_start..=close_brace];
-                    let snippet = format!(
-                        "(function(){{\nvar __nfn = {fn_code};\nreturn String(__nfn(__musico_arg));\n}})()"
-                    );
-                    if snippet.len() <= MAX_SNIPPET_BYTES {
-                        return Some(snippet);
-                    }
-                    return None;
-                }
-            }
-        }
-        cursor = rel;
-    }
-    None
+    let tail_marker = "})(_yt_player);";
+    let tail_pos = js.rfind(tail_marker)?;
+    let hook = format!("\nglobalThis.__musico_url_builder = {fn_name};\n");
+    let mut out = String::with_capacity(js.len() + hook.len());
+    out.push_str(&js[..tail_pos]);
+    out.push_str(&hook);
+    out.push_str(&js[tail_pos..]);
+    Some(out)
 }
 
 fn read_capped(resp: reqwest::blocking::Response, cap: u64) -> Result<String, String> {
@@ -437,6 +433,28 @@ fn discover_player_js_urls(client: &reqwest::blocking::Client, budget: Duration)
     urls
 }
 
+fn download_player_js_text(url: &str, deadline: Instant) -> Option<String> {
+    if !is_trusted_player_js_url(url) {
+        return None;
+    }
+    let client = PLAYER_HTTP.as_ref()?;
+    let now = Instant::now();
+    if now >= deadline {
+        return None;
+    }
+    let dl_budget = (deadline - now).min(Duration::from_secs(8));
+    let resp = client
+        .get(url)
+        .header(reqwest::header::REFERER, "https://www.youtube.com/")
+        .timeout(dl_budget)
+        .send()
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    read_capped(resp, MAX_PLAYER_JS_BYTES).ok()
+}
+
 fn fetch_player_info_uncached(deadline: Instant) -> Option<PlayerJsInfo> {
     let client = PLAYER_HTTP.as_ref()?;
     let now = Instant::now();
@@ -446,48 +464,69 @@ fn fetch_player_info_uncached(deadline: Instant) -> Option<PlayerJsInfo> {
     let discover_budget = (deadline - now).min(Duration::from_secs(4));
     let candidates = discover_player_js_urls(client, discover_budget);
     for url in candidates {
-        if !is_trusted_player_js_url(&url) {
-            continue;
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        let dl_budget = (deadline - now).min(Duration::from_secs(8));
-        let Ok(resp) = client
-            .get(&url)
-            .header(reqwest::header::REFERER, "https://www.youtube.com/")
-            .timeout(dl_budget)
-            .send()
-        else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
-        let Ok(js) = read_capped(resp, MAX_PLAYER_JS_BYTES) else {
+        let Some(js) = download_player_js_text(&url, deadline) else {
             continue;
         };
         let player_hash = extract_player_hash(&url).unwrap_or_else(|| "unknown".into());
         let signature_timestamp = extract_signature_timestamp(&js);
         let waa_api_key = extract_waa_api_key(&js);
-        let sig_script = extract_sig_solver_script(&js);
-        let n_script = extract_n_solver_script(&js);
+        let url_builder_fn = extract_url_builder_fn(&js);
+        let mut v8_loaded = false;
+        if let (Some(bridge), Some(ref fn_name)) = (PLATFORM_BRIDGE.get(), &url_builder_fn) {
+            if let (Some(instrumented), Some(timeout_ms)) = (
+                instrument_player_js(&js, fn_name),
+                remaining_timeout_ms(deadline),
+            ) {
+                v8_loaded = bridge.load_player_js(&player_hash, &instrumented, timeout_ms);
+            }
+        }
         log::info!(
-            "player_js: loaded player={player_hash} sts={signature_timestamp:?} waa_key={} sig={} n={}",
+            "player_js: loaded player={player_hash} sts={signature_timestamp:?} waa_key={} url_builder={url_builder_fn:?} v8_loaded={v8_loaded}",
             waa_api_key.is_some(),
-            sig_script.is_some(),
-            n_script.is_some()
         );
         return Some(PlayerJsInfo {
             player_hash,
+            player_url: url,
             signature_timestamp,
             waa_api_key,
-            sig_script,
-            n_script,
+            url_builder_fn,
+            v8_loaded,
         });
     }
     None
+}
+
+/// Ensures the cached player script has been loaded into the Android V8 isolate
+/// (handles the case where `player_js` prewarmed slightly before the Android
+/// bridge finished registering).
+fn ensure_v8_loaded(info: &mut PlayerJsInfo, bridge: &dyn PlatformYouTubeBridge, deadline: Instant) -> bool {
+    if info.v8_loaded {
+        return true;
+    }
+    let Some(ref fn_name) = info.url_builder_fn else {
+        return false;
+    };
+    let Some(js) = download_player_js_text(&info.player_url, deadline) else {
+        return false;
+    };
+    let Some(instrumented) = instrument_player_js(&js, fn_name) else {
+        return false;
+    };
+    let Some(timeout_ms) = remaining_timeout_ms(deadline) else {
+        return false;
+    };
+    if bridge.load_player_js(&info.player_hash, &instrumented, timeout_ms) {
+        info.v8_loaded = true;
+        if let Ok(mut guard) = PLAYER_CACHE.lock() {
+            if let Some(Ok((ref mut cached, _))) = *guard {
+                if cached.player_hash == info.player_hash {
+                    cached.v8_loaded = true;
+                }
+            }
+        }
+        return true;
+    }
+    false
 }
 
 /// Returns cached `PlayerJsInfo` without performing network I/O.
@@ -520,8 +559,8 @@ pub(crate) fn player_info_bounded(deadline: Instant) -> Option<PlayerJsInfo> {
     fetched
 }
 
-/// Pre-warms `base.js` metadata off-thread at app launch so `signatureTimestamp`
-/// and the public WAA key are already ready on the first track tap.
+/// Pre-warms `base.js` metadata off-thread at app launch so `signatureTimestamp`,
+/// the public WAA key, and the V8 isolate are warm before the first track tap.
 pub(crate) fn prewarm_async() {
     let _ = std::thread::Builder::new()
         .name("musico-playerjs-prewarm".into())
@@ -529,12 +568,51 @@ pub(crate) fn prewarm_async() {
             if crate::config::AppSettings::load().offline_mode {
                 return;
             }
-            let _ = player_info_bounded(Instant::now() + Duration::from_secs(10));
+            let _ = player_info_bounded(Instant::now() + Duration::from_secs(12));
+        });
+}
+
+/// Android launch prewarm: warms `visitorData`, `base.js` (+ V8 isolate), and
+/// initializes the BotGuard PoToken minter once off-thread so the first track
+/// tap skips cold WebView/BotGuard initialization (~50 ms per-video mint).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn prewarm_android_botguard_async() {
+    let _ = std::thread::Builder::new()
+        .name("musico-botguard-prewarm".into())
+        .spawn(|| {
+            if crate::config::AppSettings::load().offline_mode {
+                return;
+            }
+            let Some(bridge) = PLATFORM_BRIDGE.get() else {
+                return;
+            };
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let Some(visitor) = super::sources::warm_visitor_for_bridge(deadline) else {
+                log::info!("botguard prewarm: visitorData unavailable");
+                return;
+            };
+            let Some(mut info) = player_info_bounded(deadline) else {
+                log::info!("botguard prewarm: player_js unavailable");
+                return;
+            };
+            let _ = ensure_v8_loaded(&mut info, bridge.as_ref(), deadline);
+            if let Some(waa_key) = info.waa_api_key.as_deref() {
+                if let Some(timeout_ms) = remaining_timeout_ms(deadline) {
+                    let ok = bridge
+                        .mint_po_token("dQw4w9WgXcQ", &visitor, waa_key, timeout_ms)
+                        .is_some();
+                    log::info!(
+                        "botguard prewarm: finished ok={ok} v8_loaded={}",
+                        info.v8_loaded
+                    );
+                }
+            }
         });
 }
 
 /// Requests a BotGuard PoToken bundle from the registered Android WebView
-/// bridge, supplying the dynamically extracted public WAA API key.
+/// bridge, supplying the dynamically extracted public WAA API key and Rust's
+/// remaining deadline budget.
 pub(crate) fn mint_po_token_if_available(
     video_id: &str,
     visitor_data: &str,
@@ -543,7 +621,8 @@ pub(crate) fn mint_po_token_if_available(
     let bridge = PLATFORM_BRIDGE.get()?;
     let info = player_info_bounded(deadline)?;
     let waa_key = info.waa_api_key.as_deref()?;
-    bridge.mint_po_token(video_id, visitor_data, waa_key)
+    let timeout_ms = remaining_timeout_ms(deadline)?;
+    bridge.mint_po_token(video_id, visitor_data, waa_key, timeout_ms)
 }
 
 /// Parsed fields of a YouTube `signatureCipher` / `cipher` query blob.
@@ -695,85 +774,183 @@ pub(crate) fn append_po_token(url: &str, po_token: &str) -> String {
     upsert_query_param(url, "pot", po_token)
 }
 
-fn eval_cached(
-    bridge: &dyn PlatformYouTubeBridge,
+fn cache_get(
     cache: &Mutex<HashMap<(String, String), String>>,
     player_hash: &str,
-    script: &str,
     input: &str,
-    is_n_param: bool,
 ) -> Option<String> {
-    let key = (player_hash.to_string(), input.to_string());
-    if let Ok(guard) = cache.lock() {
-        if let Some(hit) = guard.get(&key) {
-            return Some(hit.clone());
-        }
-    }
-    let output = bridge.eval_js(script, input)?;
-    let trimmed = output.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_TRANSFORM_OUTPUT_LEN {
-        return None;
-    }
-    if is_n_param && (trimmed == input || trimmed.starts_with("enhanced_except_")) {
-        return None;
-    }
-    let result = trimmed.to_string();
+    cache
+        .lock()
+        .ok()?
+        .get(&(player_hash.to_string(), input.to_string()))
+        .cloned()
+}
+
+fn cache_put(
+    cache: &Mutex<HashMap<(String, String), String>>,
+    player_hash: &str,
+    input: &str,
+    output: &str,
+) {
     if let Ok(mut guard) = cache.lock() {
         if guard.len() >= TRANSFORM_CACHE_CAP {
             guard.clear();
         }
-        guard.insert(key, result.clone());
+        guard.insert(
+            (player_hash.to_string(), input.to_string()),
+            output.to_string(),
+        );
     }
-    Some(result)
 }
 
-/// Deciphers a `signatureCipher` blob using the active `base.js` + platform JS
-/// bridge. Returns `None` if no platform bridge or solver script is available.
+/// Sentinel returned by the Android V8 bridge when its WebView renderer was
+/// evicted by Android under memory pressure and needs `load_player_js` re-run.
+pub(crate) const RELOAD_REQUIRED_SENTINEL: &str = "__MUSICO_RELOAD_REQUIRED__";
+
+fn invalidate_v8_loaded(player_hash: &str) {
+    if let Ok(mut guard) = PLAYER_CACHE.lock() {
+        if let Some(Ok((ref mut cached, _))) = *guard {
+            if cached.player_hash == player_hash {
+                cached.v8_loaded = false;
+            }
+        }
+    }
+}
+
+fn solve_url_with_reload(
+    info: &mut PlayerJsInfo,
+    bridge: &dyn PlatformYouTubeBridge,
+    media_url: &str,
+    sig_param: &str,
+    signature: &str,
+    deadline: Instant,
+) -> Option<String> {
+    let timeout_ms = remaining_timeout_ms(deadline)?;
+    let first = bridge.solve_player_url(&info.player_hash, media_url, sig_param, signature, timeout_ms)?;
+    if first != RELOAD_REQUIRED_SENTINEL {
+        return Some(first);
+    }
+    info.v8_loaded = false;
+    invalidate_v8_loaded(&info.player_hash);
+    if !ensure_v8_loaded(info, bridge, deadline) {
+        return None;
+    }
+    let retry_ms = remaining_timeout_ms(deadline)?;
+    let second = bridge.solve_player_url(&info.player_hash, media_url, sig_param, signature, retry_ms)?;
+    if second == RELOAD_REQUIRED_SENTINEL {
+        None
+    } else {
+        Some(second)
+    }
+}
+
+/// Deciphers a `signatureCipher` blob (and solves its `n` parameter in the same
+/// V8 call when present!) using the loaded `base.js` player URL builder.
+/// Applies only the solved `{sp}` and `n` values onto the original clean URL
+/// (never keeping `alr=yes`).
 pub(crate) fn decipher_signature_cipher(cipher: &str, deadline: Instant) -> Option<String> {
     let bridge = PLATFORM_BRIDGE.get()?;
-    let info = player_info_bounded(deadline)?;
-    decipher_signature_cipher_with(cipher, &info, bridge.as_ref())
+    let mut info = player_info_bounded(deadline)?;
+    if !ensure_v8_loaded(&mut info, bridge.as_ref(), deadline) {
+        return None;
+    }
+    decipher_signature_cipher_with(cipher, &mut info, bridge.as_ref(), deadline)
 }
 
 fn decipher_signature_cipher_with(
     cipher: &str,
-    info: &PlayerJsInfo,
+    info: &mut PlayerJsInfo,
     bridge: &dyn PlatformYouTubeBridge,
+    deadline: Instant,
 ) -> Option<String> {
     let parts = parse_signature_cipher(cipher)?;
-    let script = info.sig_script.as_deref()?;
-    let solved = eval_cached(
-        bridge,
-        &SIG_CACHE,
-        &info.player_hash,
-        script,
-        &parts.signature,
-        false,
-    )?;
-    Some(upsert_query_param(&parts.url, &parts.sig_param, &solved))
+    let orig_n = extract_query_param(&parts.url, "n");
+    let cached_sig = cache_get(&SIG_CACHE, &info.player_hash, &parts.signature);
+    let cached_n = orig_n
+        .as_deref()
+        .and_then(|n| cache_get(&N_CACHE, &info.player_hash, n));
+
+    let (solved_sig, solved_n) = match (cached_sig, &orig_n, cached_n) {
+        (Some(s), None, _) => (s, None),
+        (Some(s), Some(_), Some(n)) => (s, Some(n)),
+        _ => {
+            let raw_solved_url = solve_url_with_reload(
+                info,
+                bridge,
+                &parts.url,
+                &parts.sig_param,
+                &parts.signature,
+                deadline,
+            )?;
+            let sig = extract_query_param(&raw_solved_url, &parts.sig_param)?;
+            if sig.is_empty() || sig.len() > MAX_TRANSFORM_OUTPUT_LEN {
+                return None;
+            }
+            cache_put(&SIG_CACHE, &info.player_hash, &parts.signature, &sig);
+
+            let maybe_n = if let Some(ref on) = orig_n {
+                extract_query_param(&raw_solved_url, "n").and_then(|sn| {
+                    if sn.is_empty()
+                        || sn.len() > MAX_TRANSFORM_OUTPUT_LEN
+                        || sn == *on
+                        || sn.starts_with("enhanced_except_")
+                    {
+                        None
+                    } else {
+                        cache_put(&N_CACHE, &info.player_hash, on, &sn);
+                        Some(sn)
+                    }
+                })
+            } else {
+                None
+            };
+            (sig, maybe_n)
+        }
+    };
+
+    let mut out = upsert_query_param(&parts.url, &parts.sig_param, &solved_sig);
+    if let Some(sn) = solved_n {
+        out = upsert_query_param(&out, "n", &sn);
+    }
+    Some(out)
 }
 
-/// Transforms a stream URL's `n` query parameter using the active `base.js` +
-/// platform JS bridge. Returns `Some(updated_url)` on success, or `None` if
-/// unavailable/unsolved.
+/// Transforms a direct stream URL's `n` query parameter using the loaded
+/// `base.js` player URL builder. Returns `Some(updated_url)` with ONLY `n=`
+/// rewritten (never keeping `alr=yes`), or `None` if unavailable/unsolved.
 pub(crate) fn transform_n_param(url: &str, deadline: Instant) -> Option<String> {
     let bridge = PLATFORM_BRIDGE.get()?;
-    let info = player_info_bounded(deadline)?;
-    transform_n_param_with(url, &info, bridge.as_ref())
+    let mut info = player_info_bounded(deadline)?;
+    if !ensure_v8_loaded(&mut info, bridge.as_ref(), deadline) {
+        return None;
+    }
+    transform_n_param_with(url, &mut info, bridge.as_ref(), deadline)
 }
 
 fn transform_n_param_with(
     url: &str,
-    info: &PlayerJsInfo,
+    info: &mut PlayerJsInfo,
     bridge: &dyn PlatformYouTubeBridge,
+    deadline: Instant,
 ) -> Option<String> {
-    let n_val = extract_query_param(url, "n")?;
-    if n_val.is_empty() {
+    let orig_n = extract_query_param(url, "n")?;
+    if orig_n.is_empty() {
         return None;
     }
-    let script = info.n_script.as_deref()?;
-    let solved = eval_cached(bridge, &N_CACHE, &info.player_hash, script, &n_val, true)?;
-    Some(upsert_query_param(url, "n", &solved))
+    if let Some(cached) = cache_get(&N_CACHE, &info.player_hash, &orig_n) {
+        return Some(upsert_query_param(url, "n", &cached));
+    }
+    let raw_solved_url = solve_url_with_reload(info, bridge, url, "", "", deadline)?;
+    let solved_n = extract_query_param(&raw_solved_url, "n")?;
+    if solved_n.is_empty()
+        || solved_n.len() > MAX_TRANSFORM_OUTPUT_LEN
+        || solved_n == orig_n
+        || solved_n.starts_with("enhanced_except_")
+    {
+        return None;
+    }
+    cache_put(&N_CACHE, &info.player_hash, &orig_n, &solved_n);
+    Some(upsert_query_param(url, "n", &solved_n))
 }
 
 #[cfg(test)]
@@ -782,17 +959,38 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct MockBridge {
-        calls: AtomicUsize,
+        solve_calls: AtomicUsize,
     }
 
     impl PlatformYouTubeBridge for MockBridge {
-        fn mint_po_token(&self, _: &str, _: &str, _: &str) -> Option<PoTokenBundle> {
+        fn mint_po_token(&self, _: &str, _: &str, _: &str, _: u64) -> Option<PoTokenBundle> {
             None
         }
 
-        fn eval_js(&self, _script: &str, arg: &str) -> Option<String> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Some(arg.chars().rev().collect())
+        fn load_player_js(&self, _: &str, _: &str, _: u64) -> bool {
+            true
+        }
+
+        fn solve_player_url(
+            &self,
+            _: &str,
+            media_url: &str,
+            sig_param: &str,
+            signature: &str,
+            _: u64,
+        ) -> Option<String> {
+            self.solve_calls.fetch_add(1, Ordering::SeqCst);
+            let mut out = upsert_query_param(media_url, "alr", "yes");
+            if let Some(n) = extract_query_param(media_url, "n") {
+                let rev_n: String = n.chars().rev().collect();
+                out = upsert_query_param(&out, "n", &rev_n);
+            }
+            if !signature.is_empty() {
+                let rev_s: String = signature.chars().rev().collect();
+                let sp = if sig_param.is_empty() { "signature" } else { sig_param };
+                out = upsert_query_param(&out, sp, &rev_s);
+            }
+            Some(out)
         }
     }
 
@@ -822,27 +1020,33 @@ mod tests {
     }
 
     #[test]
-    fn extracts_sts_and_waa_key_from_minified_js() {
-        let sample = r#"var x={signatureTimestamp:20779};var c={["X-Goog-Api-Key"]:"TestPublicWaaKey_0123456789abcdef_XYZ"};"#;
-        assert_eq!(extract_signature_timestamp(sample), Some(20779));
+    fn extracts_waa_key_in_both_player_ias_assignment_and_es6_literal_shapes() {
+        let ias_sample = r#"var x={signatureTimestamp:20779};var c={};c["X-Goog-Api-Key"]="TestPublicWaaKey_0123456789abcdef_IAS";"#;
+        let es6_sample = r#"var x={signatureTimestamp:20779};var c={["X-Goog-Api-Key"]:"TestPublicWaaKey_0123456789abcdef_ES6"};"#;
+        assert_eq!(extract_signature_timestamp(ias_sample), Some(20779));
         assert_eq!(
-            extract_waa_api_key(sample).as_deref(),
-            Some("TestPublicWaaKey_0123456789abcdef_XYZ")
+            extract_waa_api_key(ias_sample).as_deref(),
+            Some("TestPublicWaaKey_0123456789abcdef_IAS")
+        );
+        assert_eq!(
+            extract_waa_api_key(es6_sample).as_deref(),
+            Some("TestPublicWaaKey_0123456789abcdef_ES6")
         );
     }
 
     #[test]
-    fn extracts_sig_and_n_solver_snippets() {
-        let sample = r#"
-            var Ab={c1:function(a){a.reverse()},c2:function(a,b){a.splice(0,b)}};
-            var dec=function(a){a=a.split("");Ab.c1(a);Ab.c2(a,1);return a.join("")};
-            var nfn=function(a){var b=a.split("");try{b.reverse()}catch(e){return "enhanced_except_12345_"+a}return b.join("")};
-        "#;
-        let sig = extract_sig_solver_script(sample).expect("sig snippet");
-        assert!(sig.contains("var Ab={"));
-        assert!(sig.contains(".split(\"\")"));
-        let n = extract_n_solver_script(sample).expect("n snippet");
-        assert!(n.contains("enhanced_except_"));
+    fn extracts_and_instruments_b485e332_url_builder_in_ias_and_es6_shapes() {
+        let ias_js = r#"var _yt_player={};(function(g){$o=function(a,b,c){b=b===void 0?"":b;c=c===void 0?"":c;a=new g.Xo(a,!0);a.set("alr","yes");c&&(c=Yo(2,7910,Zo(18,237,c)),a[ca[20]](b,se(8,5744,c)));return a};})(_yt_player);"#;
+        let es6_js = r#"var _yt_player={};(function(g){ZH=function(a,b="",c=""){a=new g.LF(a,!0);a.set("alr","yes");c&&(c=Zl(1,5684,ge(32,4906,c)),a[w[41]](b,Xt(19,2957,c)));return a};})(_yt_player);"#;
+
+        let ias_fn = extract_url_builder_fn(ias_js).expect("player_ias url builder");
+        assert_eq!(ias_fn, "$o");
+        let instrumented = instrument_player_js(ias_js, &ias_fn).expect("instrumented");
+        assert!(instrumented.contains("globalThis.__musico_url_builder = $o;"));
+        assert!(instrumented.ends_with("})(_yt_player);"));
+
+        let es6_fn = extract_url_builder_fn(es6_js).expect("player_es6 url builder");
+        assert_eq!(es6_fn, "ZH");
     }
 
     #[test]
@@ -865,22 +1069,31 @@ mod tests {
     }
 
     #[test]
-    fn n_transform_caches_per_player_hash() {
+    fn solve_url_strips_alr_and_caches_per_player_hash() {
         let bridge = MockBridge {
-            calls: AtomicUsize::new(0),
+            solve_calls: AtomicUsize::new(0),
         };
-        let info = PlayerJsInfo {
-            player_hash: "test_hash_cache_1".into(),
+        let mut info = PlayerJsInfo {
+            player_hash: "b485e332_test_cache".into(),
+            player_url: "https://www.youtube.com/s/player/b485e332/player_ias.vflset/en_US/base.js".into(),
             signature_timestamp: Some(20779),
             waa_api_key: None,
-            sig_script: Some("sig".into()),
-            n_script: Some("n".into()),
+            url_builder_fn: Some("$o".into()),
+            v8_loaded: true,
         };
+        let deadline = Instant::now() + Duration::from_secs(5);
         let url = "https://rr1.googlevideo.com/videoplayback?itag=140&n=hello123";
-        let first = transform_n_param_with(url, &info, &bridge).expect("first solve");
-        let second = transform_n_param_with(url, &info, &bridge).expect("cached solve");
+        let first = transform_n_param_with(url, &mut info, &bridge, deadline).expect("first solve");
+        let second = transform_n_param_with(url, &mut info, &bridge, deadline).expect("cached solve");
         assert_eq!(first, "https://rr1.googlevideo.com/videoplayback?itag=140&n=321olleh");
+        assert!(!first.contains("alr=yes"), "must never leak alr=yes onto googlevideo URL");
         assert_eq!(first, second);
-        assert_eq!(bridge.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(bridge.solve_calls.load(Ordering::SeqCst), 1);
+
+        let cipher = "s=SIG123&sp=sig&url=https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%3Fitag%3D140%26n%3Dhello123";
+        let dec = decipher_signature_cipher_with(cipher, &mut info, &bridge, deadline).expect("decipher");
+        assert!(dec.contains("sig=321GIS"));
+        assert!(dec.contains("n=321olleh"));
+        assert!(!dec.contains("alr=yes"));
     }
 }

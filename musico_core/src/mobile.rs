@@ -388,11 +388,12 @@ mod android_youtube_bridge {
     }
 
     impl JniYouTubeBridge {
-        fn call_string_method(
+        fn call_string_method_with_timeout(
             &self,
             method: &str,
             sig: &str,
             args: &[&str],
+            timeout_ms: u64,
         ) -> Option<String> {
             let mut env = self.vm.attach_current_thread().ok()?;
             let mut jstrings: Vec<JString<'_>> = Vec::with_capacity(args.len());
@@ -407,7 +408,11 @@ mod android_youtube_bridge {
                     }
                 }
             }
-            let jvals: Vec<JValue<'_, '_>> = jstrings.iter().map(JValue::Object).collect();
+            let mut jvals: Vec<JValue<'_, '_>> = Vec::with_capacity(args.len() + 1);
+            for js in &jstrings {
+                jvals.push(JValue::Object(js));
+            }
+            jvals.push(JValue::Long(timeout_ms.min(i64::MAX as u64) as i64));
             let result = env.call_method(&self.bridge, method, sig, &jvals);
             if env.exception_check().unwrap_or(false) {
                 let _ = env.exception_clear();
@@ -426,6 +431,41 @@ mod android_youtube_bridge {
             }
             out
         }
+
+        fn call_bool_method_with_timeout(
+            &self,
+            method: &str,
+            sig: &str,
+            args: &[&str],
+            timeout_ms: u64,
+        ) -> bool {
+            let Ok(mut env) = self.vm.attach_current_thread() else {
+                return false;
+            };
+            let mut jstrings: Vec<JString<'_>> = Vec::with_capacity(args.len());
+            for &s in args {
+                match env.new_string(s) {
+                    Ok(js) => jstrings.push(js),
+                    Err(_) => {
+                        if env.exception_check().unwrap_or(false) {
+                            let _ = env.exception_clear();
+                        }
+                        return false;
+                    }
+                }
+            }
+            let mut jvals: Vec<JValue<'_, '_>> = Vec::with_capacity(args.len() + 1);
+            for js in &jstrings {
+                jvals.push(JValue::Object(js));
+            }
+            jvals.push(JValue::Long(timeout_ms.min(i64::MAX as u64) as i64));
+            let result = env.call_method(&self.bridge, method, sig, &jvals);
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+                return false;
+            }
+            result.ok().and_then(|v| v.z().ok()).unwrap_or(false)
+        }
     }
 
     impl PlatformYouTubeBridge for JniYouTubeBridge {
@@ -434,11 +474,13 @@ mod android_youtube_bridge {
             video_id: &str,
             visitor_data: &str,
             waa_api_key: &str,
+            timeout_ms: u64,
         ) -> Option<PoTokenBundle> {
-            let json_str = self.call_string_method(
+            let json_str = self.call_string_method_with_timeout(
                 "mintPoTokenSync",
-                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;J)Ljava/lang/String;",
                 &[video_id, visitor_data, waa_api_key],
+                timeout_ms,
             )?;
             let parsed: serde_json::Value = serde_json::from_str(&json_str).ok()?;
             let player_token = parsed.get("playerToken")?.as_str()?.trim().to_string();
@@ -458,11 +500,33 @@ mod android_youtube_bridge {
             })
         }
 
-        fn eval_js(&self, script: &str, arg: &str) -> Option<String> {
-            self.call_string_method(
-                "evalPlayerJsSync",
-                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-                &[script, arg],
+        fn load_player_js(
+            &self,
+            player_hash: &str,
+            instrumented_js: &str,
+            timeout_ms: u64,
+        ) -> bool {
+            self.call_bool_method_with_timeout(
+                "loadPlayerJsSync",
+                "(Ljava/lang/String;Ljava/lang/String;J)Z",
+                &[player_hash, instrumented_js],
+                timeout_ms,
+            )
+        }
+
+        fn solve_player_url(
+            &self,
+            player_hash: &str,
+            media_url: &str,
+            sig_param: &str,
+            signature: &str,
+            timeout_ms: u64,
+        ) -> Option<String> {
+            self.call_string_method_with_timeout(
+                "solvePlayerUrlSync",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;J)Ljava/lang/String;",
+                &[player_hash, media_url, sig_param, signature],
+                timeout_ms,
             )
         }
     }
@@ -490,6 +554,9 @@ mod android_youtube_bridge {
             vm,
             bridge: global_ref,
         }));
+        // Warm BotGuard + base.js V8 isolate off-thread at launch so the first
+        // song tap skips cold WebView/BotGuard initialization.
+        crate::online::player_js::prewarm_android_botguard_async();
         log::info!("android bridge: BotGuard PoToken + V8 JS bridge registered");
     }
 }

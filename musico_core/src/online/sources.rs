@@ -747,8 +747,33 @@ const RANGE_NEXT_CHUNK_BYTES: u64 = 524_288;
 /// Per-chunk retry limit on transient network / 5xx errors.
 const RANGE_CHUNK_RETRIES: usize = 2;
 
+/// Parses `(start, end, total)` from a `Content-Range: bytes start-end/total` header.
+fn parse_content_range(header_val: &str) -> Option<(u64, u64, Option<u64>)> {
+    let trimmed = header_val.trim();
+    let rest = trimmed
+        .strip_prefix("bytes ")
+        .or_else(|| trimmed.strip_prefix("BYTES "))?
+        .trim();
+    let (range_part, total_part) = rest.rsplit_once('/')?;
+    let (start_s, end_s) = range_part.trim().split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        Some(total_part.trim().parse::<u64>().ok()?)
+    };
+    Some((start, end, total))
+}
+
 /// Parses total resource length from a `Content-Range: bytes start-end/total` header.
 fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    if let Some((_, _, total)) = parse_content_range(header_val) {
+        return total;
+    }
     let (_, total_part) = header_val.trim().rsplit_once('/')?;
     if total_part == "*" {
         return None;
@@ -766,6 +791,7 @@ struct RangeChunkedReader {
     user_agent: Option<String>,
     current: Option<reqwest::blocking::Response>,
     pos: u64,
+    chunk_bytes_read: u64,
     total: Option<u64>,
     max_bytes: u64,
     chunk_size: u64,
@@ -795,7 +821,6 @@ impl RangeChunkedReader {
         };
         let range_hdr = format!("bytes={}-{end}", self.pos);
         let mut last_err: Option<std::io::Error> = None;
-
         for attempt in 0..=RANGE_CHUNK_RETRIES {
             if !self.streaming && Instant::now() >= self.deadline {
                 return Err(std::io::Error::new(
@@ -826,13 +851,48 @@ impl RangeChunkedReader {
                     if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
                         return Ok(false);
                     }
-                    if status == reqwest::StatusCode::PARTIAL_CONTENT || status == reqwest::StatusCode::OK {
+                    if status == reqwest::StatusCode::OK {
+                        // A mid-stream 200 OK restarts from byte 0; accepting it when
+                        // `self.pos > 0` would corrupt the audio stream.
+                        if self.pos > 0 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "range chunk unexpected HTTP 200 at offset {}",
+                                    self.pos
+                                ),
+                            ));
+                        }
+                        self.chunk_bytes_read = 0;
+                        self.current = Some(resp);
+                        return Ok(true);
+                    }
+                    if status == reqwest::StatusCode::PARTIAL_CONTENT {
                         if let Some(cr) = resp
                             .headers()
                             .get(reqwest::header::CONTENT_RANGE)
                             .and_then(|v| v.to_str().ok())
                         {
-                            if let Some(total) = parse_content_range_total(cr) {
+                            if let Some((start, _end, maybe_total)) = parse_content_range(cr) {
+                                if start != self.pos {
+                                    return Err(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        format!(
+                                            "range chunk offset mismatch: expected {}, got {start}",
+                                            self.pos
+                                        ),
+                                    ));
+                                }
+                                if let Some(total) = maybe_total {
+                                    if total > self.max_bytes {
+                                        return Err(std::io::Error::new(
+                                            std::io::ErrorKind::InvalidData,
+                                            format!("range content-length {total} B exceeds cap"),
+                                        ));
+                                    }
+                                    self.total = Some(total);
+                                }
+                            } else if let Some(total) = parse_content_range_total(cr) {
                                 if total > self.max_bytes {
                                     return Err(std::io::Error::new(
                                         std::io::ErrorKind::InvalidData,
@@ -842,6 +902,7 @@ impl RangeChunkedReader {
                                 self.total = Some(total);
                             }
                         }
+                        self.chunk_bytes_read = 0;
                         self.current = Some(resp);
                         return Ok(true);
                     }
@@ -875,9 +936,16 @@ impl Read for RangeChunkedReader {
                 let n = resp.read(buf)?;
                 if n > 0 {
                     self.pos = self.pos.saturating_add(n as u64);
+                    self.chunk_bytes_read = self.chunk_bytes_read.saturating_add(n as u64);
                     return Ok(n);
                 }
                 self.current = None;
+                if self.chunk_bytes_read == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!("empty 206 range chunk at offset {}", self.pos),
+                    ));
+                }
             }
             if !self.fetch_next_chunk()? {
                 return Ok(0);
@@ -978,11 +1046,20 @@ fn open_range_chunked_audio(
         ));
     }
 
-    let content_range_total = resp
+    let content_range_header = resp
         .headers()
         .get(reqwest::header::CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(parse_content_range_total);
+        .and_then(|v| v.to_str().ok());
+    if let Some(cr) = content_range_header {
+        if let Some((start, _, _)) = parse_content_range(cr) {
+            if start != 0 {
+                return Err(format!(
+                    "{err_prefix}: initial 206 range started at offset {start} instead of 0"
+                ));
+            }
+        }
+    }
+    let content_range_total = content_range_header.and_then(parse_content_range_total);
     let total_len = content_range_total.or(clen);
     if let Some(len) = total_len {
         if len > MAX_SOURCE_BYTES {
@@ -1009,6 +1086,7 @@ fn open_range_chunked_audio(
         user_agent: user_agent.map(str::to_string),
         current: Some(resp),
         pos: 0,
+        chunk_bytes_read: 0,
         total: total_len,
         max_bytes: MAX_SOURCE_BYTES,
         chunk_size: RANGE_NEXT_CHUNK_BYTES,
@@ -1560,19 +1638,19 @@ fn ordered_it_clients_for_platform(
     has_po_bridge: bool,
 ) -> Vec<&'static ItClientProfile> {
     let mut out: Vec<&'static ItClientProfile> = Vec::with_capacity(IT_CLIENTS.len());
-    if let Some(good_id) = last_good {
-        if let Some(p) = IT_CLIENTS.iter().find(|p| p.id == good_id) {
-            if has_warm_visitor || !p.needs_visitor {
-                out.push(p);
-            }
-        }
-    }
+    // On Android with a live BotGuard PoToken bridge, always lead with
+    // PoToken-capable clients (`WEB_REMIX`) ahead of `IOS_20` / `last_good` so
+    // an iOS partial-206 client that later 403s past 1 MB cannot preempt it.
     if has_po_bridge {
         for p in IT_CLIENTS.iter().filter(|p| p.supports_po_token) {
             push_unique_it_client(&mut out, p);
         }
-        if let Some(ios) = IT_CLIENTS.iter().find(|p| p.id == "IOS_20") {
-            push_unique_it_client(&mut out, ios);
+    }
+    if let Some(good_id) = last_good {
+        if let Some(p) = IT_CLIENTS.iter().find(|p| p.id == good_id) {
+            if has_warm_visitor || !p.needs_visitor {
+                push_unique_it_client(&mut out, p);
+            }
         }
     }
     if has_warm_visitor {
@@ -1683,6 +1761,17 @@ fn cached_visitor_data() -> Option<String> {
         Some(Ok((vd, at))) if at.elapsed() < VISITOR_TTL => Some(vd.clone()),
         _ => None,
     }
+}
+
+/// Returns a warm `visitorData` token for background bridge prewarming,
+/// fetching it within `deadline` if not yet cached.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn warm_visitor_for_bridge(deadline: Instant) -> Option<String> {
+    if let Some(vd) = cached_visitor_data() {
+        return Some(vd);
+    }
+    let client = SOURCE_CLIENT.as_ref()?;
+    visitor_data_bounded(client, deadline, true)
 }
 
 /// Cached visitor bootstrap; `None` when probes failed recently.
@@ -2133,15 +2222,9 @@ impl InnerTubeDirectSource {
                         p.id
                     ));
                 };
-                if has_n_param(&deciphered) {
-                    if let Some(solved) = super::player_js::transform_n_param(&deciphered, deadline) {
-                        (solved, false)
-                    } else {
-                        (deciphered, true)
-                    }
-                } else {
-                    (deciphered, false)
-                }
+                // `decipher_signature_cipher` already runs YouTube's URL builder
+                // solving both `{sp}` and `n` in one V8 call; never double-transform `n`.
+                (deciphered, false)
             };
 
         if let Some(ref bundle) = po_bundle {
@@ -2210,10 +2293,11 @@ impl InnerTubeDirectSource {
     ) -> Result<OpenedAudioStream, String> {
         let mut last_err = String::from("innertube-direct:");
         let warm_visitor = cached_visitor_data();
+        let has_po_bridge = super::player_js::has_platform_bridge();
         let all_profiles = ordered_it_clients_for_platform(
             warm_visitor.is_some(),
             last_good_it_client(),
-            super::player_js::has_platform_bridge(),
+            has_po_bridge,
         );
         let mut active: Vec<&'static ItClientProfile> = all_profiles
             .iter()
@@ -2226,12 +2310,28 @@ impl InnerTubeDirectSource {
             active = all_profiles;
         }
 
-        // Race the top 2 eligible profiles in parallel so a stalled or
-        // cipher-only primary client never adds a full RTT before backup wins.
-        let race_count = active.len().min(2);
+        // When Android's BotGuard PoToken bridge is registered and the lead
+        // profile supports PoToken (`WEB_REMIX`), run it SOLO first. Racing it
+        // against `IOS_20` allows `IOS_20` to win the 256 KiB startup probe in
+        // ~0.6 s, cancel `WEB_REMIX`, and then fail mid-song with HTTP 403 past
+        // the first 1 MB.
+        let mut start_idx = 0usize;
+        if has_po_bridge && active.first().is_some_and(|p| p.supports_po_token) {
+            let lead = active[0];
+            match Self::try_profile(lead, video_id, warm_visitor.clone(), deadline, streaming) {
+                Ok(opened) => return Ok(opened),
+                Err(e) => last_err = format!("{last_err}; {e}"),
+            }
+            start_idx = 1;
+        }
+
+        let rest = &active[start_idx..];
+        // Race the top 2 remaining eligible profiles in parallel so a stalled or
+        // cipher-only client never adds a full RTT before backup wins.
+        let race_count = rest.len().min(2);
         if race_count >= 2 && remaining(deadline).is_ok() {
             let (tx, rx) = std::sync::mpsc::channel::<Result<OpenedAudioStream, String>>();
-            for &profile in &active[..race_count] {
+            for &profile in &rest[..race_count] {
                 let tx_c = tx.clone();
                 let vid = video_id.to_string();
                 let v_clone = warm_visitor.clone();
@@ -2253,7 +2353,7 @@ impl InnerTubeDirectSource {
                     Err(_) => break,
                 }
             }
-        } else if let Some(&first) = active.first() {
+        } else if let Some(&first) = rest.first() {
             match Self::try_profile(first, video_id, warm_visitor.clone(), deadline, streaming) {
                 Ok(opened) => return Ok(opened),
                 Err(e) => last_err = format!("{last_err}; {e}"),
@@ -2261,7 +2361,7 @@ impl InnerTubeDirectSource {
         }
 
         // Walk any remaining profiles sequentially if the top-2 race didn't hit.
-        for &p in active.iter().skip(race_count.max(1)) {
+        for &p in rest.iter().skip(race_count.max(1)) {
             if remaining(deadline).is_err() {
                 return Err(format!("{last_err}; fast-path deadline exhausted"));
             }
@@ -3816,6 +3916,7 @@ mod tests {
             user_agent: None,
             current: Some(resp),
             pos: 0,
+            chunk_bytes_read: 0,
             total: Some(payload.len() as u64),
             max_bytes: MAX_SOURCE_BYTES,
             chunk_size: 262_144,
@@ -3872,6 +3973,150 @@ mod tests {
     fn ordered_it_clients_promotes_web_remix_when_po_bridge_present() {
         let android_order = ordered_it_clients_for_platform(true, None, true);
         assert_eq!(android_order[0].id, "WEB_REMIX");
-        assert_eq!(android_order[1].id, "IOS_20");
+        assert_ne!(android_order[1].id, "IOS_20");
+        // Even if IOS_20 succeeded on a previous track, Android with BotGuard
+        // keeps WEB_REMIX first so IOS_20 cannot preempt it into a 1 MB 403 wall.
+        let with_ios_last_good = ordered_it_clients_for_platform(true, Some("IOS_20"), true);
+        assert_eq!(with_ios_last_good[0].id, "WEB_REMIX");
+    }
+
+    #[test]
+    fn parse_content_range_validates_start_end_and_total() {
+        assert_eq!(parse_content_range("bytes 0-1023/4096"), Some((0, 1023, Some(4096))));
+        assert_eq!(parse_content_range("bytes 512-1023/*"), Some((512, 1023, None)));
+        assert_eq!(parse_content_range("bytes 1024-512/4096"), None);
+        assert_eq!(parse_content_range("invalid"), None);
+    }
+
+    #[test]
+    fn range_chunked_reader_rejects_mid_stream_200_ok() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let chunk1 = vec![0xAAu8; 4096];
+        let full_body = vec![0xBBu8; 8192];
+        let chunk1_srv = chunk1.clone();
+        let full_srv = full_body.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+
+        let handle = std::thread::spawn(move || {
+            for req_idx in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                if req_idx == 0 {
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\nContent-Range: bytes 0-4095/8192\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        chunk1_srv.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&chunk1_srv);
+                } else {
+                    // Misbehaving upstream ignores Range on chunk 2 and returns 200 OK from byte 0.
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        full_srv.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&full_srv);
+                }
+            }
+        });
+
+        let client = SOURCE_CLIENT.as_ref().expect("SOURCE_CLIENT");
+        let url = format!("http://{addr}/videoplayback?clen=8192");
+        let resp = client
+            .get(&url)
+            .header(reqwest::header::RANGE, "bytes=0-4095")
+            .send()
+            .expect("first range probe");
+        assert_eq!(resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        let mut r = RangeChunkedReader {
+            client,
+            url,
+            user_agent: None,
+            current: Some(resp),
+            pos: 0,
+            chunk_bytes_read: 0,
+            total: Some(8192),
+            max_bytes: MAX_SOURCE_BYTES,
+            chunk_size: 4096,
+            streaming: true,
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+        let mut got = Vec::new();
+        let err = r.read_to_end(&mut got).expect_err("mid-stream 200 OK must error");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(got, chunk1);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn range_chunked_reader_errors_on_empty_206_chunk() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let chunk1 = vec![0xCCu8; 1024];
+        let chunk1_srv = chunk1.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+
+        let handle = std::thread::spawn(move || {
+            for req_idx in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                if req_idx == 0 {
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\nContent-Range: bytes 0-1023/4096\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        chunk1_srv.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&chunk1_srv);
+                } else {
+                    // Empty 206 chunk (0 body bytes before total) must error, never infinite-loop.
+                    let hdr = "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\nContent-Range: bytes 1024-2047/4096\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(hdr.as_bytes());
+                }
+            }
+        });
+
+        let client = SOURCE_CLIENT.as_ref().expect("SOURCE_CLIENT");
+        let url = format!("http://{addr}/videoplayback?clen=4096");
+        let resp = client
+            .get(&url)
+            .header(reqwest::header::RANGE, "bytes=0-1023")
+            .send()
+            .expect("first range probe");
+        assert_eq!(resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        let mut r = RangeChunkedReader {
+            client,
+            url,
+            user_agent: None,
+            current: Some(resp),
+            pos: 0,
+            chunk_bytes_read: 0,
+            total: Some(4096),
+            max_bytes: MAX_SOURCE_BYTES,
+            chunk_size: 1024,
+            streaming: true,
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+        let mut got = Vec::new();
+        let err = r.read_to_end(&mut got).expect_err("empty 206 chunk must error");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(got, chunk1);
+        handle.join().unwrap();
     }
 }

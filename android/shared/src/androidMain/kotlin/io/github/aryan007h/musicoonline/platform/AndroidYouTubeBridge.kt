@@ -13,6 +13,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
@@ -95,6 +96,8 @@ class AndroidYouTubeBridge(context: Context) {
 
     /**
      * Synchronous JNI entrypoint called from Rust background threads.
+     * Respects Rust's remaining deadline (`timeoutMs`) so Kotlin never holds
+     * `poMutex` or runs outbound BotGuard HTTP calls after Rust stops waiting.
      * Returns JSON `{"playerToken":"...","videoToken":"...","visitorData":"..."}`
      * or `null` if unavailable, on cooldown, or timed out.
      */
@@ -103,6 +106,7 @@ class AndroidYouTubeBridge(context: Context) {
         videoId: String,
         visitorData: String,
         waaApiKey: String,
+        timeoutMs: Long,
     ): String? {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             Log.w(TAG, "mintPoTokenSync refused on main thread")
@@ -114,10 +118,12 @@ class AndroidYouTubeBridge(context: Context) {
         if (!isValidWaaApiKey(waaApiKey)) {
             return null
         }
+        val effectiveTimeoutMs = timeoutMs.coerceIn(MIN_TIMEOUT_MS, MAX_MINT_TIMEOUT_MS)
+        val deadlineMs = System.currentTimeMillis() + effectiveTimeoutMs
         return runCatching {
             runBlocking {
-                withTimeout(TOTAL_MINT_TIMEOUT_MS.milliseconds) {
-                    mintPoToken(videoId, visitorData, waaApiKey)
+                withTimeout(effectiveTimeoutMs.milliseconds) {
+                    mintPoToken(videoId, visitorData, waaApiKey, deadlineMs)
                 }
             }
         }.onFailure { err ->
@@ -126,27 +132,78 @@ class AndroidYouTubeBridge(context: Context) {
     }
 
     /**
-     * Synchronous JNI entrypoint called from Rust background threads to evaluate
-     * an extracted `base.js` `n`-transform or `signatureCipher` snippet inside a
-     * locked-down network-blocked V8 WebView.
+     * Synchronous JNI entrypoint called from Rust background threads to load an
+     * instrumented `base.js` once per `playerHash` into a locked-down
+     * network-blocked V8 WebView.
      */
     @Suppress("unused")
-    fun evalPlayerJsSync(script: String, arg: String): String? {
+    fun loadPlayerJsSync(
+        playerHash: String,
+        instrumentedJs: String,
+        timeoutMs: Long,
+    ): Boolean {
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            Log.w(TAG, "evalPlayerJsSync refused on main thread")
-            return null
+            Log.w(TAG, "loadPlayerJsSync refused on main thread")
+            return false
         }
-        if (script.isBlank() || script.length > MAX_JS_SCRIPT_CHARS || arg.length > MAX_JS_ARG_CHARS) {
-            return null
+        if (!isValidPlayerHash(playerHash) ||
+            instrumentedJs.isBlank() ||
+            instrumentedJs.length > MAX_PLAYER_JS_CHARS
+        ) {
+            return false
         }
+        val effectiveTimeoutMs = timeoutMs.coerceIn(MIN_TIMEOUT_MS, MAX_PLAYER_LOAD_TIMEOUT_MS)
+        val deadlineMs = System.currentTimeMillis() + effectiveTimeoutMs
         return runCatching {
             runBlocking {
-                withTimeout(JS_EVAL_TOTAL_TIMEOUT_MS.milliseconds) {
-                    evalPlayerJs(script, arg)
+                withTimeout(effectiveTimeoutMs.milliseconds) {
+                    loadPlayerJs(playerHash, instrumentedJs, deadlineMs)
                 }
             }
         }.onFailure { err ->
-            Log.w(TAG, "Player JS eval failed: ${err::class.simpleName}")
+            Log.w(TAG, "Player JS load failed: ${err::class.simpleName}")
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Synchronous JNI entrypoint called from Rust background threads to solve a
+     * playback URL (`n`-challenge and optional `signatureCipher`) using the
+     * loaded `base.js` player URL builder inside the locked-down V8 WebView.
+     *
+     * Returns the solved URL string, `"__MUSICO_RELOAD_REQUIRED__"` if the
+     * WebView renderer was evicted and needs `loadPlayerJsSync` re-run, or
+     * `null` on failure/timeout.
+     */
+    @Suppress("unused")
+    fun solvePlayerUrlSync(
+        playerHash: String,
+        mediaUrl: String,
+        sigParam: String,
+        signature: String,
+        timeoutMs: Long,
+    ): String? {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            Log.w(TAG, "solvePlayerUrlSync refused on main thread")
+            return null
+        }
+        if (!isValidPlayerHash(playerHash) ||
+            mediaUrl.isBlank() ||
+            mediaUrl.length > MAX_URL_CHARS ||
+            sigParam.length > MAX_SIG_PARAM_CHARS ||
+            signature.length > MAX_SIG_CHARS
+        ) {
+            return null
+        }
+        val effectiveTimeoutMs = timeoutMs.coerceIn(MIN_TIMEOUT_MS, MAX_SOLVE_TIMEOUT_MS)
+        val deadlineMs = System.currentTimeMillis() + effectiveTimeoutMs
+        return runCatching {
+            runBlocking {
+                withTimeout(effectiveTimeoutMs.milliseconds) {
+                    solvePlayerUrl(playerHash, mediaUrl, sigParam, signature, deadlineMs)
+                }
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "Player URL solve failed: ${err::class.simpleName}")
         }.getOrNull()
     }
 
@@ -154,6 +211,7 @@ class AndroidYouTubeBridge(context: Context) {
         videoId: String,
         visitorData: String,
         waaApiKey: String,
+        deadlineMs: Long,
     ): String? = poMutex.withLock {
         val now = System.currentTimeMillis()
         if (lastFailureAtMs > 0L && now - lastFailureAtMs < FAILURE_COOLDOWN_MS) {
@@ -167,6 +225,8 @@ class AndroidYouTubeBridge(context: Context) {
             activeVisitorData != visitorData
 
         val minter = if (needsNewMinter) {
+            val initBudgetMs = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(0L)
+            if (initBudgetMs < MIN_OPERATION_BUDGET_MS) return null
             current?.close()
             activeMinter = null
             cachedPlayerToken = null
@@ -177,6 +237,7 @@ class AndroidYouTubeBridge(context: Context) {
                     visitorData = visitorData,
                     videoId = videoId,
                     waaApiKey = waaApiKey,
+                    initTimeoutMs = initBudgetMs,
                 ).also { created ->
                     activeMinter = created
                     activeVisitorData = visitorData
@@ -193,7 +254,11 @@ class AndroidYouTubeBridge(context: Context) {
         }
 
         val playerToken = cachedPlayerToken ?: try {
-            minter.generate(visitorData).also { cachedPlayerToken = it }
+            val genBudgetMs = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(0L)
+            if (genBudgetMs < MIN_OPERATION_BUDGET_MS) return null
+            minter.generate(visitorData, genBudgetMs).also { cachedPlayerToken = it }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             invalidateMinterLocked()
             throw e
@@ -202,12 +267,16 @@ class AndroidYouTubeBridge(context: Context) {
         val cacheKey = "$visitorData|$videoId"
         val cachedVid = videoTokenCache[cacheKey]?.takeIf { it.expiresAtMs > System.currentTimeMillis() }
         val videoToken = cachedVid?.token ?: try {
-            minter.generate(videoId).also { tok ->
+            val genBudgetMs = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(0L)
+            if (genBudgetMs < MIN_OPERATION_BUDGET_MS) return null
+            minter.generate(videoId, genBudgetMs).also { tok ->
                 if (videoTokenCache.size >= MAX_VIDEO_TOKEN_CACHE) {
                     videoTokenCache.clear()
                 }
                 videoTokenCache[cacheKey] = CachedToken(tok, minter.expiresAtMs)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             invalidateMinterLocked()
             throw e
@@ -228,13 +297,55 @@ class AndroidYouTubeBridge(context: Context) {
         lastFailureAtMs = System.currentTimeMillis()
     }
 
-    private suspend fun evalPlayerJs(script: String, arg: String): String? = jsMutex.withLock {
-        val evaluator = jsSandbox?.takeUnless { it.isDead } ?: run {
-            jsSandbox?.close()
-            SandboxedJsEvaluator.create(appContext).also { jsSandbox = it }
+    private suspend fun loadPlayerJs(
+        playerHash: String,
+        instrumentedJs: String,
+        deadlineMs: Long,
+    ): Boolean = jsMutex.withLock {
+        val existing = jsSandbox
+        if (existing != null && !existing.isDead && existing.loadedPlayerHash == playerHash) {
+            return true
         }
+        val budgetMs = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(0L)
+        if (budgetMs < MIN_OPERATION_BUDGET_MS) return false
+
+        // Always start a clean WebView when switching player hashes or recovering
+        // from renderer death so previous 3 MB closure memory is released.
+        existing?.close()
+        jsSandbox = null
+        val evaluator = SandboxedJsEvaluator.create(appContext)
         return try {
-            evaluator.evaluate(script, arg)
+            val ok = evaluator.loadPlayer(playerHash, instrumentedJs, budgetMs)
+            if (ok) {
+                jsSandbox = evaluator
+            } else {
+                evaluator.close()
+            }
+            ok
+        } catch (e: CancellationException) {
+            evaluator.close()
+            throw e
+        } catch (e: Exception) {
+            evaluator.close()
+            throw e
+        }
+    }
+
+    private suspend fun solvePlayerUrl(
+        playerHash: String,
+        mediaUrl: String,
+        sigParam: String,
+        signature: String,
+        deadlineMs: Long,
+    ): String? = jsMutex.withLock {
+        val evaluator = jsSandbox?.takeUnless { it.isDead }
+        if (evaluator == null || evaluator.loadedPlayerHash != playerHash) {
+            return RELOAD_REQUIRED_SENTINEL
+        }
+        val budgetMs = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(0L)
+        if (budgetMs < MIN_OPERATION_BUDGET_MS) return null
+        return try {
+            evaluator.solveUrl(mediaUrl, sigParam, signature, budgetMs)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -246,34 +357,48 @@ class AndroidYouTubeBridge(context: Context) {
 
     companion object {
         private const val TAG = "AndroidYouTubeBridge"
-        private const val TOTAL_MINT_TIMEOUT_MS = 18_000L
-        private const val JS_EVAL_TOTAL_TIMEOUT_MS = 5_000L
+        private const val RELOAD_REQUIRED_SENTINEL = "__MUSICO_RELOAD_REQUIRED__"
+        private const val MIN_TIMEOUT_MS = 1_000L
+        private const val MIN_OPERATION_BUDGET_MS = 250L
+        private const val MAX_MINT_TIMEOUT_MS = 20_000L
+        private const val MAX_PLAYER_LOAD_TIMEOUT_MS = 12_000L
+        private const val MAX_SOLVE_TIMEOUT_MS = 6_000L
         private const val FAILURE_COOLDOWN_MS = 30_000L
         private const val MAX_VIDEO_TOKEN_CACHE = 128
         private const val IDENTIFIER_LIMIT = 1024
-        private const val MAX_JS_SCRIPT_CHARS = 128 * 1024
-        private const val MAX_JS_ARG_CHARS = 4096
+        private const val MAX_PLAYER_JS_CHARS = 8 * 1024 * 1024
+        private const val MAX_URL_CHARS = 8192
+        private const val MAX_SIG_PARAM_CHARS = 32
+        private const val MAX_SIG_CHARS = 4096
 
         private val VIDEO_ID_REGEX = Regex("^[A-Za-z0-9_-]{6,32}$")
         private val WAA_KEY_REGEX = Regex("^[A-Za-z0-9_-]{25,64}$")
+        private val PLAYER_HASH_REGEX = Regex("^[A-Za-z0-9_-]{4,64}$")
 
         private fun isValidVideoId(id: String): Boolean = VIDEO_ID_REGEX.matches(id)
         private fun isValidWaaApiKey(key: String): Boolean = WAA_KEY_REGEX.matches(key)
+        private fun isValidPlayerHash(hash: String): Boolean = PLAYER_HASH_REGEX.matches(hash)
     }
 }
 
 private class PoTokenException(message: String) : Exception(message)
 
 /**
- * Isolated network-blocked headless [WebView] dedicated solely to evaluating
- * extracted `base.js` transform snippets via V8.
+ * Isolated network-blocked headless [WebView] dedicated solely to loading an
+ * instrumented `base.js` once per player version and invoking YouTube's own
+ * internal playback URL builder (`signatureCipher` + `n`-challenge) via V8.
  */
 @SuppressLint("SetJavaScriptEnabled")
 private class SandboxedJsEvaluator private constructor(
     private val webView: WebView,
 ) {
     private val counter = AtomicLong(0L)
+    private val pageReady = CompletableDeferred<Unit>()
     private val pending = ConcurrentHashMap<String, CancellableContinuation<String?>>()
+
+    @Volatile
+    var loadedPlayerHash: String? = null
+        private set
 
     @Volatile
     var isDead: Boolean = false
@@ -294,12 +419,18 @@ private class SandboxedJsEvaluator private constructor(
         webView.addJavascriptInterface(this, JS_BRIDGE_NAME)
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, url: String?) {
+                pageReady.complete(Unit)
+            }
+
             override fun onRenderProcessGone(
                 view: WebView,
                 detail: RenderProcessGoneDetail,
             ): Boolean {
                 isDead = true
+                loadedPlayerHash = null
                 val err = IllegalStateException("JS sandbox renderer exited")
+                pageReady.completeExceptionally(err)
                 pending.keys.toList().forEach { k ->
                     pending.remove(k)?.resumeWithException(err)
                 }
@@ -307,7 +438,7 @@ private class SandboxedJsEvaluator private constructor(
             }
         }
         webView.loadDataWithBaseURL(
-            "https://localhost.invalid/",
+            "https://www.youtube.com/",
             "<!DOCTYPE html><html><head></head><body></body></html>",
             "text/html",
             "utf-8",
@@ -315,21 +446,47 @@ private class SandboxedJsEvaluator private constructor(
         )
     }
 
-    suspend fun evaluate(script: String, arg: String): String? {
+    suspend fun loadPlayer(
+        playerHash: String,
+        instrumentedJs: String,
+        timeoutMs: Long,
+    ): Boolean {
         if (isDead) throw IllegalStateException("JS sandbox unavailable")
         val reqId = counter.incrementAndGet().toString()
-        val argLiteral = JsonPrimitive(arg).toString()
-        val wrapped = """
+        // Queue base.js in true global script scope via evaluateJavascript (no
+        // HTML <script> escaping hazards), followed FIFO by installing the URL
+        // solver wrapper that dynamically locates the URL object's zero-arg
+        // prototype serializer returning "https://".
+        val installWrapper = """
             (function() {
                 var __reqId = "$reqId";
                 try {
-                    var __musico_arg = $argLiteral;
-                    var __out = ($script);
-                    if (typeof __out === "string" && __out.length <= $MAX_OUTPUT_CHARS) {
-                        $JS_BRIDGE_NAME.onResult(__reqId, __out);
-                    } else {
-                        $JS_BRIDGE_NAME.onError(__reqId, "invalid result");
+                    if (typeof globalThis.__musico_url_builder !== "function") {
+                        $JS_BRIDGE_NAME.onError(__reqId, "url_builder missing");
+                        return;
                     }
+                    globalThis.__musico_solve_url = function(url, sp, sig) {
+                        var obj = globalThis.__musico_url_builder(url, sp || "", sig || "");
+                        if (typeof obj === "string") return obj;
+                        if (!obj || typeof obj !== "object") return null;
+                        var proto = Object.getPrototypeOf(obj);
+                        var keys = proto ? Object.getOwnPropertyNames(proto) : [];
+                        for (var i = 0; i < keys.length; i++) {
+                            var k = keys[i];
+                            if (k === "constructor" || k === "clone" || k === "get" || k === "set") continue;
+                            var fn = obj[k];
+                            if (typeof fn === "function" && fn.length === 0) {
+                                try {
+                                    var out = fn.call(obj);
+                                    if (typeof out === "string" && out.indexOf("https://") === 0) {
+                                        return out;
+                                    }
+                                } catch (_) {}
+                            }
+                        }
+                        return null;
+                    };
+                    $JS_BRIDGE_NAME.onResult(__reqId, "ok");
                 } catch (e) {
                     $JS_BRIDGE_NAME.onError(__reqId, String(e));
                 }
@@ -337,17 +494,74 @@ private class SandboxedJsEvaluator private constructor(
         """.trimIndent()
 
         return try {
-            withTimeout(EVAL_TIMEOUT_MS.milliseconds) {
+            val res = withTimeout(timeoutMs.milliseconds) {
+                pageReady.await()
                 withContext(Dispatchers.Main) {
                     suspendCancellableCoroutine<String?> { cont ->
                         pending[reqId] = cont
                         cont.invokeOnCancellation { pending.remove(reqId) }
-                        webView.evaluateJavascript(wrapped, null)
+                        webView.evaluateJavascript(instrumentedJs, null)
+                        webView.evaluateJavascript(installWrapper, null)
+                    }
+                }
+            }
+            if (res == "ok") {
+                loadedPlayerHash = playerHash
+                true
+            } else {
+                false
+            }
+        } catch (e: TimeoutCancellationException) {
+            isDead = true
+            loadedPlayerHash = null
+            pending.remove(reqId)
+            throw e
+        }
+    }
+
+    suspend fun solveUrl(
+        mediaUrl: String,
+        sigParam: String,
+        signature: String,
+        timeoutMs: Long,
+    ): String? {
+        if (isDead) throw IllegalStateException("JS sandbox unavailable")
+        val reqId = counter.incrementAndGet().toString()
+        val urlLiteral = JsonPrimitive(mediaUrl).toString()
+        val spLiteral = JsonPrimitive(sigParam).toString()
+        val sigLiteral = JsonPrimitive(signature).toString()
+        val callScript = """
+            (function() {
+                var __reqId = "$reqId";
+                try {
+                    if (typeof globalThis.__musico_solve_url !== "function") {
+                        $JS_BRIDGE_NAME.onError(__reqId, "solver missing");
+                        return;
+                    }
+                    var __out = globalThis.__musico_solve_url($urlLiteral, $spLiteral, $sigLiteral);
+                    if (typeof __out === "string" && __out.length > 0 && __out.length <= $MAX_OUTPUT_CHARS) {
+                        $JS_BRIDGE_NAME.onResult(__reqId, __out);
+                    } else {
+                        $JS_BRIDGE_NAME.onError(__reqId, "invalid solved url");
+                    }
+                } catch (e) {
+                    $JS_BRIDGE_NAME.onError(__reqId, String(e));
+                }
+            })();
+        """.trimIndent()
+        return try {
+            withTimeout(timeoutMs.milliseconds) {
+                withContext(Dispatchers.Main) {
+                    suspendCancellableCoroutine<String?> { cont ->
+                        pending[reqId] = cont
+                        cont.invokeOnCancellation { pending.remove(reqId) }
+                        webView.evaluateJavascript(callScript, null)
                     }
                 }
             }
         } catch (e: TimeoutCancellationException) {
             isDead = true
+            loadedPlayerHash = null
             pending.remove(reqId)
             throw e
         }
@@ -365,6 +579,8 @@ private class SandboxedJsEvaluator private constructor(
 
     fun close() {
         isDead = true
+        loadedPlayerHash = null
+        pageReady.cancel()
         pending.keys.toList().forEach { k ->
             pending.remove(k)?.cancel()
         }
@@ -379,8 +595,7 @@ private class SandboxedJsEvaluator private constructor(
 
     companion object {
         private const val JS_BRIDGE_NAME = "MusicoJsBridge"
-        private const val EVAL_TIMEOUT_MS = 4_000L
-        private const val MAX_OUTPUT_CHARS = 4096
+        private const val MAX_OUTPUT_CHARS = 8192
 
         suspend fun create(context: Context): SandboxedJsEvaluator =
             withContext(Dispatchers.Main) {
@@ -400,6 +615,7 @@ private class BotGuardPoTokenMinter private constructor(
     private val visitorData: String,
     private val challengeVideoId: String,
     private val waaApiKey: String,
+    private val initDeadlineMs: Long,
     private val initialization: CancellableContinuation<BotGuardPoTokenMinter>,
 ) {
     private val scope = MainScope()
@@ -473,6 +689,7 @@ private class BotGuardPoTokenMinter private constructor(
                         "Cookie" to CONSENT_COOKIE,
                     ),
                     maxBytes = WATCH_PAGE_BODY_LIMIT_BYTES,
+                    timeoutMs = remainingHttpTimeoutMs(),
                 )
             }
             initializationStage = "challenge-parse"
@@ -486,6 +703,7 @@ private class BotGuardPoTokenMinter private constructor(
                     urlStr = interpreterUrl,
                     headers = mapOf("User-Agent" to USER_AGENT),
                     maxBytes = INTERPRETER_BODY_LIMIT_BYTES,
+                    timeoutMs = remainingHttpTimeoutMs(),
                 )
             }
             initializationStage = "challenge-javascript"
@@ -529,6 +747,7 @@ private class BotGuardPoTokenMinter private constructor(
                         "x-user-agent" to "grpc-web-javascript/0.1",
                     ),
                     maxBytes = BOTGUARD_BODY_LIMIT_BYTES,
+                    timeoutMs = remainingHttpTimeoutMs(),
                 )
             }
             initializationStage = "minter-javascript"
@@ -574,11 +793,18 @@ private class BotGuardPoTokenMinter private constructor(
         failInitialization(PoTokenException("BotGuard JS error: ${error.take(120)}"))
     }
 
-    suspend fun generate(identifier: String): String {
+    private fun remainingHttpTimeoutMs(): Int {
+        val rem = initDeadlineMs - System.currentTimeMillis()
+        if (rem <= 0L) throw PoTokenException("BotGuard init deadline exhausted")
+        return rem.coerceIn(1_500L, HTTP_READ_TIMEOUT_MS.toLong()).toInt()
+    }
+
+    suspend fun generate(identifier: String, timeoutMs: Long = GENERATE_TIMEOUT_MS): String {
         if (closed || isDead || isExpired) throw PoTokenException("BotGuard minter is unavailable")
+        val effectiveTimeoutMs = timeoutMs.coerceIn(250L, GENERATE_TIMEOUT_MS)
         val requestKey = "${requestCounter.incrementAndGet()}"
         return try {
-            withTimeout(GENERATE_TIMEOUT_MS.milliseconds) {
+            withTimeout(effectiveTimeoutMs.milliseconds) {
                 withContext(Dispatchers.Main) {
                     suspendCancellableCoroutine<String> { continuation ->
                         pendingTokens[requestKey] = continuation
@@ -762,10 +988,13 @@ private class BotGuardPoTokenMinter private constructor(
             visitorData: String,
             videoId: String,
             waaApiKey: String,
+            initTimeoutMs: Long = INITIALIZATION_TIMEOUT_MS,
         ): BotGuardPoTokenMinter {
+            val effectiveInitMs = initTimeoutMs.coerceIn(500L, INITIALIZATION_TIMEOUT_MS)
+            val initDeadlineMs = System.currentTimeMillis() + effectiveInitMs
             var created: BotGuardPoTokenMinter? = null
             try {
-                return withTimeout(INITIALIZATION_TIMEOUT_MS.milliseconds) {
+                return withTimeout(effectiveInitMs.milliseconds) {
                     withContext(Dispatchers.Main) {
                         suspendCancellableCoroutine<BotGuardPoTokenMinter> { continuation ->
                             BotGuardPoTokenMinter(
@@ -773,6 +1002,7 @@ private class BotGuardPoTokenMinter private constructor(
                                 visitorData,
                                 videoId,
                                 waaApiKey,
+                                initDeadlineMs,
                                 continuation,
                             ).also { minter ->
                                 created = minter
@@ -804,12 +1034,13 @@ private class BotGuardPoTokenMinter private constructor(
             urlStr: String,
             headers: Map<String, String>,
             maxBytes: Int,
+            timeoutMs: Int,
         ): String {
             val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = false
-                connectTimeout = HTTP_CONNECT_TIMEOUT_MS
-                readTimeout = HTTP_READ_TIMEOUT_MS
+                connectTimeout = minOf(HTTP_CONNECT_TIMEOUT_MS, timeoutMs)
+                readTimeout = timeoutMs
                 headers.forEach { (k, v) -> setRequestProperty(k, v) }
             }
             return try {
@@ -830,14 +1061,15 @@ private class BotGuardPoTokenMinter private constructor(
             contentType: String,
             headers: Map<String, String>,
             maxBytes: Int,
+            timeoutMs: Int,
         ): String {
             val bodyBytes = body.toByteArray(Charsets.UTF_8)
             val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 doOutput = true
                 instanceFollowRedirects = false
-                connectTimeout = HTTP_CONNECT_TIMEOUT_MS
-                readTimeout = HTTP_READ_TIMEOUT_MS
+                connectTimeout = minOf(HTTP_CONNECT_TIMEOUT_MS, timeoutMs)
+                readTimeout = timeoutMs
                 setRequestProperty("Content-Type", contentType)
                 headers.forEach { (k, v) -> setRequestProperty(k, v) }
                 setFixedLengthStreamingMode(bodyBytes.size)
