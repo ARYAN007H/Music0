@@ -192,7 +192,7 @@ object DesktopPlatformHost {
 class DesktopPlatformUpdater : PlatformUpdater {
     private val json = Json { ignoreUnknownKeys = true }
 
-    override fun currentVersion(): String = "1.0.2-cmp"
+    override fun currentVersion(): String = "1.0.3-cmp"
 
     override suspend fun check(): UpdateInfo = withContext(DesktopPlatformHost.ioDispatcher) {
         val reply = MusicoCore.call("app.update.check")

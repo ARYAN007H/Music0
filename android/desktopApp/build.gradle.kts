@@ -17,11 +17,11 @@ dependencies {
     implementation(libs.kotlinx.coroutines.swing)
 }
 
-val musicoVersionName: String = (project.findProperty("musicoVersionName") as String?) ?: "1.0.2"
+val musicoVersionName: String = (project.findProperty("musicoVersionName") as String?) ?: "1.0.3"
 val musicoPackageVersion: String = musicoVersionName
     .removePrefix("v")
     .substringBefore('-')
-    .ifBlank { "1.0.2" }
+    .ifBlank { "1.0.3" }
 
 compose.desktop {
     application {
