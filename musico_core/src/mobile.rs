@@ -370,6 +370,197 @@ fn app_display_version() -> &'static str {
     }
 }
 
+
+/// Android-only JNI bridge wiring `AndroidYouTubeBridge` (headless locked-down
+/// WebView BotGuard PoToken minter + sandboxed V8 `base.js` JS evaluator) into
+/// `online::player_js` so Android InnerTube playback has full PoToken + cipher
+/// + `n`-transform parity with Metrolist.
+#[cfg(target_os = "android")]
+mod android_youtube_bridge {
+    use std::sync::Arc;
+    use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
+    use jni::{JNIEnv, JavaVM};
+    use crate::online::player_js::{PlatformYouTubeBridge, PoTokenBundle};
+
+    struct JniYouTubeBridge {
+        vm: JavaVM,
+        bridge: GlobalRef,
+    }
+
+    impl JniYouTubeBridge {
+        fn call_string_method_with_timeout(
+            &self,
+            method: &str,
+            sig: &str,
+            args: &[&str],
+            timeout_ms: u64,
+        ) -> Option<String> {
+            let mut env = self.vm.attach_current_thread().ok()?;
+            let mut jstrings: Vec<JString<'_>> = Vec::with_capacity(args.len());
+            for &s in args {
+                match env.new_string(s) {
+                    Ok(js) => jstrings.push(js),
+                    Err(_) => {
+                        if env.exception_check().unwrap_or(false) {
+                            let _ = env.exception_clear();
+                        }
+                        return None;
+                    }
+                }
+            }
+            let mut jvals: Vec<JValue<'_, '_>> = Vec::with_capacity(args.len() + 1);
+            for js in &jstrings {
+                jvals.push(JValue::Object(js));
+            }
+            jvals.push(JValue::Long(timeout_ms.min(i64::MAX as u64) as i64));
+            let result = env.call_method(&self.bridge, method, sig, &jvals);
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+                return None;
+            }
+            let val = result.ok()?;
+            let obj = val.l().ok()?;
+            if obj.is_null() {
+                return None;
+            }
+            let jstr = JString::from(obj);
+            let out = env.get_string(&jstr).ok().map(String::from);
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+                return None;
+            }
+            out
+        }
+
+        fn call_bool_method_with_timeout(
+            &self,
+            method: &str,
+            sig: &str,
+            args: &[&str],
+            timeout_ms: u64,
+        ) -> bool {
+            let Ok(mut env) = self.vm.attach_current_thread() else {
+                return false;
+            };
+            let mut jstrings: Vec<JString<'_>> = Vec::with_capacity(args.len());
+            for &s in args {
+                match env.new_string(s) {
+                    Ok(js) => jstrings.push(js),
+                    Err(_) => {
+                        if env.exception_check().unwrap_or(false) {
+                            let _ = env.exception_clear();
+                        }
+                        return false;
+                    }
+                }
+            }
+            let mut jvals: Vec<JValue<'_, '_>> = Vec::with_capacity(args.len() + 1);
+            for js in &jstrings {
+                jvals.push(JValue::Object(js));
+            }
+            jvals.push(JValue::Long(timeout_ms.min(i64::MAX as u64) as i64));
+            let result = env.call_method(&self.bridge, method, sig, &jvals);
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+                return false;
+            }
+            result.ok().and_then(|v| v.z().ok()).unwrap_or(false)
+        }
+    }
+
+    impl PlatformYouTubeBridge for JniYouTubeBridge {
+        fn mint_po_token(
+            &self,
+            video_id: &str,
+            visitor_data: &str,
+            waa_api_key: &str,
+            timeout_ms: u64,
+        ) -> Option<PoTokenBundle> {
+            let json_str = self.call_string_method_with_timeout(
+                "mintPoTokenSync",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;J)Ljava/lang/String;",
+                &[video_id, visitor_data, waa_api_key],
+                timeout_ms,
+            )?;
+            let parsed: serde_json::Value = serde_json::from_str(&json_str).ok()?;
+            let player_token = parsed.get("playerToken")?.as_str()?.trim().to_string();
+            let video_token = parsed.get("videoToken")?.as_str()?.trim().to_string();
+            let vd = parsed
+                .get("visitorData")
+                .and_then(|v| v.as_str())
+                .unwrap_or(visitor_data)
+                .to_string();
+            if player_token.is_empty() || video_token.is_empty() {
+                return None;
+            }
+            Some(PoTokenBundle {
+                player_token,
+                video_token,
+                visitor_data: vd,
+            })
+        }
+
+        fn load_player_js(
+            &self,
+            player_hash: &str,
+            instrumented_js: &str,
+            timeout_ms: u64,
+        ) -> bool {
+            self.call_bool_method_with_timeout(
+                "loadPlayerJsSync",
+                "(Ljava/lang/String;Ljava/lang/String;J)Z",
+                &[player_hash, instrumented_js],
+                timeout_ms,
+            )
+        }
+
+        fn solve_player_url(
+            &self,
+            player_hash: &str,
+            media_url: &str,
+            sig_param: &str,
+            signature: &str,
+            timeout_ms: u64,
+        ) -> Option<String> {
+            self.call_string_method_with_timeout(
+                "solvePlayerUrlSync",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;J)Ljava/lang/String;",
+                &[player_hash, media_url, sig_param, signature],
+                timeout_ms,
+            )
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_aryan007h_musicoonline_core_MusicoCore_registerAndroidBridgeNative<
+        'local,
+    >(
+        env: JNIEnv<'local>,
+        _class: JClass<'local>,
+        bridge: JObject<'local>,
+    ) {
+        if bridge.is_null() {
+            return;
+        }
+        let Ok(vm) = env.get_java_vm() else {
+            log::warn!("android bridge: failed to obtain JavaVM");
+            return;
+        };
+        let Ok(global_ref) = env.new_global_ref(bridge) else {
+            log::warn!("android bridge: failed to create GlobalRef");
+            return;
+        };
+        crate::online::player_js::register_platform_bridge(Arc::new(JniYouTubeBridge {
+            vm,
+            bridge: global_ref,
+        }));
+        // Warm BotGuard + base.js V8 isolate off-thread at launch so the first
+        // song tap skips cold WebView/BotGuard initialization.
+        crate::online::player_js::prewarm_android_botguard_async();
+        log::info!("android bridge: BotGuard PoToken + V8 JS bridge registered");
+    }
+}
+
 /// The one IPC entry: `MusicoCore.invoke(cmd, argsJson)`.
 #[no_mangle]
 pub extern "system" fn Java_io_github_aryan007h_musicoonline_core_MusicoCore_invoke<'local>(

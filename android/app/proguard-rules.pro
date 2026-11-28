@@ -9,3 +9,10 @@
 -keepclasseswithmembers class io.github.aryan007h.musicoonline.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+
+# JNI bridge & Android WebView BotGuard/V8 callbacks (looked up by name from Rust JNI and WebView JS).
+-keep class io.github.aryan007h.musicoonline.core.MusicoCore { *; }
+-keep class io.github.aryan007h.musicoonline.platform.AndroidYouTubeBridge { *; }
+-keepclassmembers class io.github.aryan007h.musicoonline.platform.** {
+    @android.webkit.JavascriptInterface <methods>;
+}

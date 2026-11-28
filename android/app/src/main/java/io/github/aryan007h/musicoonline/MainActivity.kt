@@ -74,6 +74,7 @@ class MainActivity : ComponentActivity() {
 
         AndroidPlatformHost.init(applicationContext)
         MusicoCore.init(filesDir.absolutePath, cacheDir.absolutePath)
+        MusicoCore.registerAndroidBridge(applicationContext)
 
         // Release notifications (Android 13+ runtime permission).
         if (Build.VERSION.SDK_INT >= 33 &&
