@@ -1,5 +1,7 @@
 package io.github.aryan007h.musicoonline.core
 
+import android.content.Context
+import io.github.aryan007h.musicoonline.platform.AndroidYouTubeBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
@@ -41,7 +43,21 @@ actual object MusicoCore {
         }
     }
 
+    @Volatile
+    private var bridgeRegistered = false
+
+    fun registerAndroidBridge(context: Context) {
+        if (bridgeRegistered || !_isLoaded) return
+        synchronized(this) {
+            if (bridgeRegistered || !_isLoaded) return
+            registerAndroidBridgeNative(AndroidYouTubeBridge(context.applicationContext))
+            bridgeRegistered = true
+        }
+    }
+
     private external fun initNative(filesDir: String, cacheDir: String)
+
+    private external fun registerAndroidBridgeNative(bridge: Any)
 
     private external fun invoke(cmd: String, argsJson: String): String
 

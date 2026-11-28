@@ -366,6 +366,43 @@ pub fn resolve_stream(video_id: &str, budget: Duration) -> Result<PathBuf, Strin
 /// when all three children are busy instead of pinning "resolving".
 /// Worst interactive case ≈ fast-path budget (10 s, spent first by design,
 /// #53) + [`PLAY_RESOLVE_BUDGET`] (90 s).
+/// Best-effort post-failure rescue using YouTube's lightweight `oEmbed`
+/// metadata endpoint (~200 ms) to recover clean `(title, artist)` and retry
+/// JioSaavn direct CDN resolution — especially critical on Android where
+/// `yt-dlp` is not available and tracks may arrive with empty/noisy metadata
+/// or lose the initial parallel race under mobile latency.
+fn oembed_enriched_track(track: &OnlineTrack) -> Option<OnlineTrack> {
+    let mut meta = super::sources::fetch_video_metadata(&track.video_id)?;
+    if meta.duration_secs.is_none() {
+        meta.duration_secs = track.duration_secs;
+    }
+    Some(meta)
+}
+
+fn try_oembed_saavn_rescue_file(track: &OnlineTrack) -> Option<PathBuf> {
+    let enriched = oembed_enriched_track(track)?;
+    log::info!(
+        "oembed->saavn file rescue for {}: title={:?} artist={:?}",
+        track.video_id,
+        enriched.title,
+        enriched.artist
+    );
+    let path = super::saavn::try_cross_source_resolve(&enriched)?;
+    write_track_sidecar(&path, track);
+    Some(path)
+}
+
+fn try_oembed_saavn_rescue_stream(track: &OnlineTrack) -> Option<super::saavn::CrossSourceStream> {
+    let enriched = oembed_enriched_track(track)?;
+    log::info!(
+        "oembed->saavn stream rescue for {}: title={:?} artist={:?}",
+        track.video_id,
+        enriched.title,
+        enriched.artist
+    );
+    super::saavn::try_cross_source_open_stream(&enriched)
+}
+
 pub fn resolve_track(track: &OnlineTrack, interactive: bool) -> Result<PathBuf, String> {
     // Multi-source dispatch (#54): saavn tracks resolve through the direct-URL
     // path (no yt-dlp anywhere); the yt-dlp flow below is untouched for YT ids.
@@ -436,6 +473,16 @@ pub fn resolve_track(track: &OnlineTrack, interactive: bool) -> Result<PathBuf, 
         )
     } else {
         resolve_with_mode(&track.video_id, RESOLVE_ATTEMPTS, BG_PER_ATTEMPT, None, true)
+    };
+    let result = match result {
+        Ok(path) => Ok(path),
+        Err(err) => {
+            if let Some(rescued) = try_oembed_saavn_rescue_file(track) {
+                Ok(rescued)
+            } else {
+                Err(err)
+            }
+        }
     };
     if !interactive {
         cover.join();
@@ -551,15 +598,29 @@ where
     }
 
     let fallback_to_yt_dlp_or_file =
-        |_loopback: &mut dyn FnMut(super::sources::OpenedAudioStream, String, &str) -> Result<String, String>| {
+        |loopback: &mut dyn FnMut(super::sources::OpenedAudioStream, String, &str) -> Result<String, String>| {
             #[cfg(not(target_os = "android"))]
             if yt_dlp_available() {
                 if let Ok(opened) = open_yt_dlp_stream(&track.video_id) {
                     let ext = cache_ext_for_content_type(&opened.content_type);
-                    if let Ok(url) = _loopback(opened, track.video_id.clone(), ext) {
+                    if let Ok(url) = loopback(opened, track.video_id.clone(), ext) {
                         return Ok(url);
                     }
                 }
+            }
+            // Rescue via YouTube oEmbed -> JioSaavn direct CDN before failing
+            // (crucial on Android where yt-dlp is absent, or when the initial
+            // track had empty/noisy metadata or timed out during the race).
+            match try_oembed_saavn_rescue_stream(track) {
+                Some(super::saavn::CrossSourceStream::Cached(hit)) => {
+                    return Ok(hit.display().to_string());
+                }
+                Some(super::saavn::CrossSourceStream::Opened(matched, opened)) => {
+                    if let Ok(url) = loopback(opened, matched.song_id(), "mp4") {
+                        return Ok(url);
+                    }
+                }
+                None => {}
             }
             resolve_with_mode(
                 &track.video_id,

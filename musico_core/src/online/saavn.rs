@@ -63,7 +63,7 @@ pub const SEARCH_MERGE_LIMIT: usize = 10;
 const API_TIMEOUT: Duration = Duration::from_secs(6);
 /// Tight timeout for best-effort cross-source lookup while racing InnerTube
 /// Direct so a slow JioSaavn lookup never drags cold-start playback.
-const CROSS_SOURCE_SEARCH_TIMEOUT: Duration = Duration::from_millis(2_500);
+const CROSS_SOURCE_SEARCH_TIMEOUT: Duration = Duration::from_millis(5_500);
 /// Background resolve budget, mirroring stream.rs's 2 × 120 s total.
 const RESOLVE_BUDGET: Duration = Duration::from_secs(240);
 /// Interactive resolve budget, mirroring `stream::PLAY_RESOLVE_BUDGET`.
@@ -661,6 +661,19 @@ fn strip_video_noise(title: &str) -> String {
 /// attempt #1 without wasting an RTT on "(Official Video)" noise. YTM also
 /// renders international songs as `"native - romanized"` (e.g.
 /// `"すずめ - Suzume (feat. Toaka)"`), so the romanized tail follows cleanly.
+/// Strips YouTube's auto-generated topic channel suffix (`" - Topic"`, `"- Topic"`)
+/// so artist queries and token matching stay clean across catalogs.
+fn strip_topic_suffix(artist: &str) -> &str {
+    let trimmed = artist.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for suffix in [" - topic", "- topic", " – topic", " — topic"] {
+        if lower.ends_with(suffix) {
+            return trimmed[..trimmed.len() - suffix.len()].trim();
+        }
+    }
+    trimmed
+}
+
 fn cross_source_queries(track: &OnlineTrack) -> Option<(String, String, Vec<String>)> {
     let title = track.title.trim();
     if title.is_empty() {
@@ -672,25 +685,34 @@ fn cross_source_queries(track: &OnlineTrack) -> Option<(String, String, Vec<Stri
     if req_title.is_empty() {
         return None;
     }
-    let req_artist = track.artist.to_lowercase();
+    let clean_artist = strip_topic_suffix(&track.artist);
+    let req_artist = clean_artist.to_lowercase();
     let mut queries: Vec<String> = Vec::new();
     let mut push_unique = |q: String| {
-        if !queries.contains(&q) {
-            queries.push(q);
+        let trimmed = q.trim().to_string();
+        if !trimmed.is_empty() && !queries.contains(&trimmed) {
+            queries.push(trimmed);
         }
     };
-    push_unique(format!("{} {}", primary, track.artist));
+    let join_q = |t: &str| {
+        if clean_artist.is_empty() {
+            t.to_string()
+        } else {
+            format!("{t} {clean_artist}")
+        }
+    };
+    push_unique(join_q(primary));
     if primary != title {
-        push_unique(format!("{} {}", title, track.artist));
+        push_unique(join_q(title));
     }
     if let Some(pos) = title.rfind(" - ") {
         let tail = title[pos + 3..].trim();
         if !tail.is_empty() && tail != title {
             let cleaned_tail = strip_video_noise(tail);
             if !cleaned_tail.is_empty() {
-                push_unique(format!("{} {}", cleaned_tail, track.artist));
+                push_unique(join_q(&cleaned_tail));
             }
-            push_unique(format!("{} {}", tail, track.artist));
+            push_unique(join_q(tail));
         }
     }
     Some((req_title, req_artist, queries))
@@ -735,9 +757,15 @@ fn pick_best_cross_source<T>(
 /// Streaming variant of [`try_cross_source_resolve`]: returns either an already
 /// cached JioSaavn file or an open CDN stream ready for the loopback range server.
 pub(crate) fn try_cross_source_open_stream(track: &OnlineTrack) -> Option<CrossSourceStream> {
-    let (req_title, req_artist, queries) = cross_source_queries(track)?;
+    let Some((req_title, req_artist, queries)) = cross_source_queries(track) else {
+        log::info!("saavn cross-source stream skipped for {}: empty title", track.video_id);
+        return None;
+    };
+    let mut total_candidates = 0usize;
+    let mut last_cdn_err: Option<String> = None;
     for query in queries {
         let candidates = search_hits_with_timeout(&query, 6, CROSS_SOURCE_SEARCH_TIMEOUT);
+        total_candidates += candidates.len();
         let matched = pick_best_cross_source(
             candidates,
             &req_title,
@@ -747,6 +775,11 @@ pub(crate) fn try_cross_source_open_stream(track: &OnlineTrack) -> Option<CrossS
         );
         if let Some(matched) = matched {
             if let Some(hit) = stream::cached_file(&matched.track.song_id()) {
+                log::info!(
+                    "saavn cross-source stream cache hit for {} -> {}",
+                    track.video_id,
+                    matched.track.song_id()
+                );
                 return Some(CrossSourceStream::Cached(hit));
             }
             // Fast 2-RTT path: decrypt encrypted_media_url directly from the
@@ -756,11 +789,34 @@ pub(crate) fn try_cross_source_open_stream(track: &OnlineTrack) -> Option<CrossS
                     .or_else(|_| open_saavn_stream(&matched.track, true)),
                 None => open_saavn_stream(&matched.track, true),
             };
-            if let Ok(opened) = opened {
-                return Some(CrossSourceStream::Opened(matched.track, opened));
+            match opened {
+                Ok(opened) => {
+                    log::info!(
+                        "saavn cross-source stream opened for {} -> {} ({:?})",
+                        track.video_id,
+                        matched.track.song_id(),
+                        matched.track.title
+                    );
+                    return Some(CrossSourceStream::Opened(matched.track, opened));
+                }
+                Err(e) => {
+                    log::info!(
+                        "saavn cross-source CDN open failed for {} -> {}: {e}",
+                        track.video_id,
+                        matched.track.song_id()
+                    );
+                    last_cdn_err = Some(e);
+                }
             }
         }
     }
+    log::info!(
+        "saavn cross-source stream miss for {} (title={:?}, artist={:?}, candidates={total_candidates}, cdn_err={:?})",
+        track.video_id,
+        track.title,
+        track.artist,
+        last_cdn_err
+    );
     None
 }
 
@@ -768,9 +824,15 @@ pub(crate) fn try_cross_source_open_stream(track: &OnlineTrack) -> Option<CrossS
 /// match on JioSaavn's direct CDN for a track from another source (e.g. YouTube) so it can
 /// resolve in ~200ms via direct HTTPS instead of waiting on slow extractors.
 pub(crate) fn try_cross_source_resolve(track: &OnlineTrack) -> Option<PathBuf> {
-    let (req_title, req_artist, queries) = cross_source_queries(track)?;
+    let Some((req_title, req_artist, queries)) = cross_source_queries(track) else {
+        log::info!("saavn cross-source file skipped for {}: empty title", track.video_id);
+        return None;
+    };
+    let mut total_candidates = 0usize;
+    let mut last_cdn_err: Option<String> = None;
     for query in queries {
         let candidates = search_songs_with_timeout(&query, 6, CROSS_SOURCE_SEARCH_TIMEOUT);
+        total_candidates += candidates.len();
         let matched = pick_best_cross_source(
             candidates,
             &req_title,
@@ -779,13 +841,35 @@ pub(crate) fn try_cross_source_resolve(track: &OnlineTrack) -> Option<PathBuf> {
             |t| t,
         );
         if let Some(matched) = matched {
-            if let Ok(path) = resolve_track(&matched, true) {
-                return Some(path);
+            match resolve_track(&matched, true) {
+                Ok(path) => {
+                    log::info!(
+                        "saavn cross-source file hit for {} -> {}",
+                        track.video_id,
+                        matched.song_id()
+                    );
+                    return Some(path);
+                }
+                Err(e) => {
+                    log::info!(
+                        "saavn cross-source file download failed for {} -> {}: {e}",
+                        track.video_id,
+                        matched.song_id()
+                    );
+                    last_cdn_err = Some(e);
+                }
             }
             // The best identity match failed to resolve (dead saavn id?) —
             // keep trying query variants / candidates rather than giving up.
         }
     }
+    log::info!(
+        "saavn cross-source file miss for {} (title={:?}, artist={:?}, candidates={total_candidates}, cdn_err={:?})",
+        track.video_id,
+        track.title,
+        track.artist,
+        last_cdn_err
+    );
     None
 }
 
@@ -1410,5 +1494,49 @@ mod tests {
             &u("http://169.254.169.254/latest/meta-data"),
         )
         .is_err());
+    }
+
+    #[test]
+    fn strip_topic_suffix_cleans_ytm_topic_channels() {
+        assert_eq!(strip_topic_suffix("Mehul Mahesh - Topic"), "Mehul Mahesh");
+        assert_eq!(strip_topic_suffix("Arijit Singh - topic "), "Arijit Singh");
+        assert_eq!(strip_topic_suffix("RADWIMPS"), "RADWIMPS");
+    }
+
+    #[test]
+    fn cross_source_queries_strips_topic_and_matches_candidate() {
+        let track = OnlineTrack {
+            video_id: "a-HEb1vJhQ0".into(),
+            title: "Zulfein (Official Video)".into(),
+            artist: "Mehul Mahesh - Topic".into(),
+            album: String::new(),
+            duration_secs: Some(192),
+            thumbnail: None,
+            cached: false,
+            source: "yt".into(),
+            artist_browse_id: None,
+        };
+        let (req_title, req_artist, queries) = cross_source_queries(&track).expect("queries");
+        assert_eq!(req_title, "zulfein");
+        assert_eq!(req_artist, "mehul mahesh");
+        assert_eq!(queries[0], "Zulfein Mehul Mahesh");
+
+        let candidate = OnlineTrack {
+            video_id: "98P7gblJ".into(),
+            title: "Zulfein".into(),
+            artist: "Mehul Mahesh".into(),
+            album: "Zulfein".into(),
+            duration_secs: Some(195),
+            thumbnail: None,
+            cached: false,
+            source: SOURCE.into(),
+            artist_browse_id: None,
+        };
+        assert!(cross_source_candidate_matches(
+            &req_title,
+            &req_artist,
+            track.duration_secs,
+            &candidate
+        ));
     }
 }
