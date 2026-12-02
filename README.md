@@ -45,7 +45,7 @@ Windows) · pure-Rust `musico_core` JNI engine.
   <img src="docs/screenshots/profile.png" width="24%" alt="Music0 — Listener profile with play stats, taste profile, and quick theme switcher"/>
   <img src="docs/screenshots/import-playlist.png" width="24%" alt="Music0 — Importing a playlist from a Spotify / Apple Music link or CSV / JSON / M3U file"/>
   <img src="docs/screenshots/mobile-queue.png" width="24%" alt="Music0 — Compact Up Next queue with per-track remove"/>
-  <img src="docs/screenshots/home.png" width="24%" alt="Music0 — Desktop Home: Jump back in quick picks, Spotlight hero card, and floating player dock"/>
+  <img src="docs/screenshots/home.png" width="24%" alt="Music0 — Desktop Home: For Your Taste hero carousel, quick picks, favorite artists, and floating player dock"/>
   <br/>
   <img src="docs/screenshots/library.png" width="24%" alt="Music0 — Library: Recently Played, Liked Songs, Downloads, Albums, and Smart Mixes"/>
   <img src="docs/screenshots/radio-moods.png" width="24%" alt="Music0 — Radio: Ambient, moods &amp; stations grid"/>
@@ -59,7 +59,7 @@ Windows) · pure-Rust `musico_core` JNI engine.
   <br/>
   <img src="docs/screenshots/queue-up-next.png" width="24%" alt="Music0 — Now Playing with the Up Next queue panel"/>
   <img src="docs/screenshots/albums.png" width="24%" alt="Music0 — Albums grid with one-tap Save to library"/>
-  <img src="docs/screenshots/library-dark.png" width="24%" alt="Music0 — Library in dark mode with full palette theming"/>
+  <img src="docs/screenshots/home-shelves.png" width="24%" alt="Music0 — Home shelves: Favorite artists, Made for you mixes, and Because you like… picks"/>
   <img src="docs/screenshots/radio-station.png" width="24%" alt="Music0 — Radio station detail: curated Commute playlists"/>
 </p>
 </details>
