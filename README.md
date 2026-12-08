@@ -126,6 +126,21 @@ Download the **v1.0.3** bundles from
 | **macOS Apple Silicon** | `Music0-macos-arm64.dmg` or `Music0-macos-arm64.app.tar.gz` |
 | **Windows x86_64** | `Music0-windows-x86_64.msi` or portable `Music0-windows-x86_64.zip` |
 
+### Nix / NixOS
+
+```sh
+nix run github:ARYAN007H/music0
+```
+
+The flake repackages the released `x86_64-linux` AppImage (it bundles its own
+JRE), so NixOS support is `x86_64-linux` only:
+
+```nix
+inputs.music0.url = "github:ARYAN007H/music0";
+# nixpkgs.overlays = [ music0.overlays.default ];
+environment.systemPackages = [ pkgs.music0 ];
+```
+
 The macOS and Windows builds are **not code-signed**. On macOS, right-click the
 app → **Open** on first launch, or run:
 
